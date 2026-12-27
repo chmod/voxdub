@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voxdub.local/schemas/speaker_bank.schema.json",
+  "title": "SpeakerBank",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "series_id",
+    "target_lang",
+    "characters"
+  ],
+  "properties": {
+    "series_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_lang": {
+      "type": "string",
+      "minLength": 2
+    },
+    "characters": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CharacterVoiceProfile"
+      }
+    }
+  },
+  "$defs": {
+    "EmotionTag": {
+      "type": "string",
+      "enum": [
+        "neutral",
+        "excited",
+        "angry",
+        "whisper"
+      ]
+    },
+    "VoiceRefClip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clip_id",
+        "wav_path",
+        "duration_ms",
+        "emotion",
+        "energy_db"
+      ],
+      "properties": {
+        "clip_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "wav_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "emotion": {
+          "$ref": "#/$defs/EmotionTag"
+        },
+        "energy_db": {
+          "type": "number"
+        }
+      }
+    },
+    "CharacterVoiceProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "speaker_id",
+        "display_name",
+        "clips"
+      ],
+      "properties": {
+        "speaker_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "clips": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VoiceRefClip"
+          }
+        }
+      }
+    }
+  }
+}

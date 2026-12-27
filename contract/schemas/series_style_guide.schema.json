@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voxdub.local/schemas/series_style_guide.schema.json",
+  "title": "SeriesStyleGuide",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "series_id",
+    "source_lang",
+    "target_lang",
+    "characters",
+    "glossary",
+    "general_tone_notes"
+  ],
+  "properties": {
+    "series_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_lang": {
+      "type": "string",
+      "minLength": 2
+    },
+    "target_lang": {
+      "type": "string",
+      "minLength": 2
+    },
+    "characters": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/StyleCharacterEntry"
+      }
+    },
+    "glossary": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GlossaryTerm"
+      }
+    },
+    "general_tone_notes": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "StyleCharacterEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "speaker_id",
+        "canonical_name",
+        "grammatical_gender",
+        "register_notes",
+        "catchphrases"
+      ],
+      "properties": {
+        "speaker_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canonical_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "grammatical_gender": {
+          "type": "string"
+        },
+        "register_notes": {
+          "type": "string"
+        },
+        "catchphrases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "GlossaryTerm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_term",
+        "target_term",
+        "notes"
+      ],
+      "properties": {
+        "source_term": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_term": {
+          "type": "string",
+          "minLength": 1
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

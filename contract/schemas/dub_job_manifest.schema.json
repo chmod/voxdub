@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voxdub.local/schemas/dub_job_manifest.schema.json",
+  "title": "DubJobManifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "job_id",
+    "source_video_path",
+    "source_video_sha256",
+    "reference_video_paths",
+    "reference_video_sha256s",
+    "source_lang",
+    "target_lang",
+    "tts_engine",
+    "llm_config",
+    "attestation",
+    "current_step",
+    "steps",
+    "output_video_path"
+  ],
+  "properties": {
+    "job_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_video_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_video_sha256": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reference_video_paths": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "reference_video_sha256s": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "source_lang": {
+      "type": "string",
+      "minLength": 2
+    },
+    "target_lang": {
+      "type": "string",
+      "minLength": 2
+    },
+    "tts_engine": {
+      "type": "string",
+      "minLength": 1
+    },
+    "llm_config": {
+      "$ref": "#/$defs/LlmJobConfig"
+    },
+    "attestation": {
+      "$ref": "#/$defs/RightsAttestation"
+    },
+    "current_step": {
+      "$ref": "#/$defs/DagStep"
+    },
+    "steps": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/StepRecord"
+      }
+    },
+    "output_video_path": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "$defs": {
+    "DagStep": {
+      "type": "string",
+      "enum": [
+        "created",
+        "attested",
+        "demuxed",
+        "separated",
+        "voice_banked",
+        "transcribed",
+        "style_guide_extracted",
+        "translated",
+        "synthesized",
+        "mixed_and_muxed",
+        "completed",
+        "failed"
+      ]
+    },
+    "LlmJobConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "base_url",
+        "bible_model",
+        "translate_model"
+      ],
+      "properties": {
+        "backend": {
+          "type": "string",
+          "enum": [
+            "stub",
+            "openai-compat"
+          ]
+        },
+        "base_url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bible_model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "translate_model": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "RightsAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attested",
+        "attested_at_utc",
+        "method"
+      ],
+      "properties": {
+        "attested": {
+          "type": "boolean"
+        },
+        "attested_at_utc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "interactive_prompt",
+            "cli_flag"
+          ]
+        }
+      }
+    },
+    "StepRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "updated_at_utc",
+        "artifact_paths",
+        "error"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "running",
+            "completed",
+            "failed"
+          ]
+        },
+        "updated_at_utc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifact_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

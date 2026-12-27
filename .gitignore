@@ -1,0 +1,39 @@
+# Build & runtime outputs
+/rust/target/
+/sidecar/.venv/
+/sidecar/workers/**/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Empty-shell & BYO-media guardrails: NEVER commit media, voice banks, or job artifacts
+/.voxdub-data/
+/jobs/
+*.db
+*.db-shm
+*.db-wal
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.aac
+*.m4a
+*.safetensors
+*.pt
+*.pth
+*.gguf
+*.onnx
+
+# macOS / editor files
+.DS_Store
+.idea/
+.vscode/
+*.tmp
+*.tmp.*

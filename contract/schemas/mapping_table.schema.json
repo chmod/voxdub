@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voxdub.local/schemas/mapping_table.schema.json",
+  "title": "MappingTable",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "job_id",
+    "entries"
+  ],
+  "properties": {
+    "job_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SpeakerMapEntry"
+      }
+    }
+  },
+  "$defs": {
+    "SpeakerMapEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_speaker_cluster",
+        "action",
+        "target_speaker_id"
+      ],
+      "properties": {
+        "source_speaker_cluster": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "map",
+            "skip_sfx"
+          ]
+        },
+        "target_speaker_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

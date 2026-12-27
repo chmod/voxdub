@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voxdub.local/schemas/transcript_segment.schema.json",
+  "title": "TranscriptSegment",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "segment_id",
+    "start_ms",
+    "end_ms",
+    "duration_budget_ms",
+    "source_speaker_cluster",
+    "emotion",
+    "source_text",
+    "translated_text",
+    "synthesized_wav_path"
+  ],
+  "properties": {
+    "segment_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "start_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "end_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "duration_budget_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "source_speaker_cluster": {
+      "type": "string",
+      "minLength": 1
+    },
+    "emotion": {
+      "type": "string",
+      "enum": [
+        "neutral",
+        "excited",
+        "angry",
+        "whisper"
+      ]
+    },
+    "source_text": {
+      "type": "string"
+    },
+    "translated_text": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "synthesized_wav_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}
