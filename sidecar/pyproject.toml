@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "voxdub-sidecar"
+version = "0.1.0"
+description = "Local FastAPI ML sidecar for voxdub cartoon localization"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "numpy>=1.26.0",
+    "pydantic>=2.9.0",
+    "soundfile>=0.12.1",
+    "uvicorn>=0.30.0",
+]
+
+[project.optional-dependencies]
+chatterbox-mlx = [
+    "chatterbox-mlx",
+]
+chatterbox-torch = [
+    "chatterbox-tts",
+]
+mlx = [
+    "mlx",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18.2",
+    "jsonschema>=4.23.0",
+    "pytest>=8.3.0",
+]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "chatterbox-mlx" },
+        { extra = "chatterbox-torch" },
+    ],
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["voxdub_sidecar", "benchmarks"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

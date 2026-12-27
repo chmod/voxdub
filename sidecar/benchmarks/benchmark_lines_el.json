@@ -1,0 +1,72 @@
+[
+  {
+    "line_id": "line_01",
+    "source_text": "Hold onto your helmets, we are blasting off!",
+    "greek_text": "Κρατήστε γερά τα κράνη σας, απογειωνόμαστε!",
+    "emotion": "excited",
+    "duration_budget_ms": 2600
+  },
+  {
+    "line_id": "line_02",
+    "source_text": "Wait a second, did that toaster just wink at me?",
+    "greek_text": "Μισό λεπτό, αυτή η τοστιέρα μού έκλεισε το μάτι;",
+    "emotion": "neutral",
+    "duration_budget_ms": 2900
+  },
+  {
+    "line_id": "line_03",
+    "source_text": "Who pressed the giant red button again?!",
+    "greek_text": "Ποιος πάτησε πάλι το τεράστιο κόκκινο κουμπί;",
+    "emotion": "angry",
+    "duration_budget_ms": 2700
+  },
+  {
+    "line_id": "line_04",
+    "source_text": "Shhh! Tiptoe past the sleeping guard robot.",
+    "greek_text": "Σσσς! Πέρασε στις μύτες δίπλα απ' το ρομπότ.",
+    "emotion": "whisper",
+    "duration_budget_ms": 2800
+  },
+  {
+    "line_id": "line_05",
+    "source_text": "Aha! We did it!",
+    "greek_text": "Αχά! Τα καταφέραμε!",
+    "emotion": "excited",
+    "duration_budget_ms": 1400
+  },
+  {
+    "line_id": "line_06",
+    "source_text": "Check the radar screen and steer left around the clouds.",
+    "greek_text": "Κοίτα την οθόνη του ραντάρ και στρίψε αριστερά απ' τα σύννεφα.",
+    "emotion": "neutral",
+    "duration_budget_ms": 3800
+  },
+  {
+    "line_id": "line_07",
+    "source_text": "Give back my golden wrench right this instant!",
+    "greek_text": "Δώσε πίσω το χρυσό μου γαλλικό κλειδί αμέσως τώρα!",
+    "emotion": "angry",
+    "duration_budget_ms": 3100
+  },
+  {
+    "line_id": "line_08",
+    "source_text": "Psst, the secret map is hidden under the teapot.",
+    "greek_text": "Ψιτ, ο μυστικός χάρτης είναι κάτω απ' την τσαγιέρα.",
+    "emotion": "whisper",
+    "duration_budget_ms": 3200
+  },
+  {
+    "line_id": "line_09",
+    "source_text": "Look at all those sparkling jelly comets in the sky!",
+    "greek_text": "Κοιτάξτε πόσοι λαμπεροί ζελεδένιοι κομήτες πετάνε στον ουρανό!",
+    "emotion": "excited",
+    "duration_budget_ms": 4200
+  },
+  {
+    "line_id": "line_10",
+    "source_text": "All clear, team.",
+    "greek_text": "Όλα καθαρά, ομάδα.",
+    "emotion": "neutral",
+    "duration_budget_ms": 1350
+  }
+]
