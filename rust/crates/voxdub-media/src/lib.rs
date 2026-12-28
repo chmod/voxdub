@@ -410,10 +410,16 @@ impl MediaEngine for FfmpegMediaEngine {
         &self,
         source_video: &Path,
         dubbed_wav: &Path,
-        out_mp4: &Path,
+        out_path: &Path,
         provenance: &ProvenanceMetadata,
     ) -> Result<()> {
-        let tmp_mp4 = next_media_tmp_path(out_mp4, "mp4")?;
+        let format = detect_output_format(out_path);
+        let ext = match format {
+            OutputContainerFormat::Mp3 => "mp3",
+            OutputContainerFormat::Wav => "wav",
+            OutputContainerFormat::Mp4 => "mp4",
+        };
+        let tmp_out = next_media_tmp_path(out_path, ext)?;
         let comment = format!(
             "voxdub:ai_generated_audio=true;regulation=EU-AI-Act-Article-50;source_lang={};target_lang={};tts_engine={};job_id={}",
             provenance.source_lang,
@@ -422,29 +428,7 @@ impl MediaEngine for FfmpegMediaEngine {
             provenance.job_id
         );
 
-        let args = vec![
-            "-y".to_string(),
-            "-v".to_string(),
-            "error".to_string(),
-            "-i".to_string(),
-            source_video.to_string_lossy().into_owned(),
-            "-i".to_string(),
-            dubbed_wav.to_string_lossy().into_owned(),
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            "1:a:0".to_string(),
-            "-c:v".to_string(),
-            "copy".to_string(),
-            "-c:a".to_string(),
-            "aac".to_string(),
-            "-ac".to_string(),
-            "2".to_string(),
-            "-b:a".to_string(),
-            "192k".to_string(),
-            "-shortest".to_string(),
-            "-movflags".to_string(),
-            "+faststart+use_metadata_tags".to_string(),
+        let metadata_args = [
             "-metadata".to_string(),
             format!("comment={comment}"),
             "-metadata".to_string(),
@@ -457,24 +441,107 @@ impl MediaEngine for FfmpegMediaEngine {
             format!("voxdub_tts_engine={}", provenance.tts_engine),
             "-metadata".to_string(),
             format!("voxdub_target_lang={}", provenance.target_lang),
-            "-f".to_string(),
-            "mp4".to_string(),
-            tmp_mp4.to_string_lossy().into_owned(),
         ];
 
+        let mut args = match format {
+            OutputContainerFormat::Mp3 => vec![
+                "-y".to_string(),
+                "-v".to_string(),
+                "error".to_string(),
+                "-i".to_string(),
+                dubbed_wav.to_string_lossy().into_owned(),
+                "-vn".to_string(),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-ar".to_string(),
+                "48000".to_string(),
+                "-c:a".to_string(),
+                "libmp3lame".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+                "-id3v2_version".to_string(),
+                "3".to_string(),
+            ],
+            OutputContainerFormat::Wav => vec![
+                "-y".to_string(),
+                "-v".to_string(),
+                "error".to_string(),
+                "-i".to_string(),
+                dubbed_wav.to_string_lossy().into_owned(),
+                "-vn".to_string(),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-ar".to_string(),
+                "48000".to_string(),
+                "-c:a".to_string(),
+                "pcm_s16le".to_string(),
+            ],
+            OutputContainerFormat::Mp4 => vec![
+                "-y".to_string(),
+                "-v".to_string(),
+                "error".to_string(),
+                "-i".to_string(),
+                source_video.to_string_lossy().into_owned(),
+                "-i".to_string(),
+                dubbed_wav.to_string_lossy().into_owned(),
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "1:a:0".to_string(),
+                "-c:v".to_string(),
+                "copy".to_string(),
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-ac".to_string(),
+                "2".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+                "-shortest".to_string(),
+                "-movflags".to_string(),
+                "+faststart+use_metadata_tags".to_string(),
+            ],
+        };
+
+        args.extend(metadata_args);
+        args.extend([
+            "-f".to_string(),
+            ext.to_string(),
+            tmp_out.to_string_lossy().into_owned(),
+        ]);
+
         if let Err(err) = self.run_ffmpeg(&args).await {
-            let _ = fs::remove_file(&tmp_mp4);
+            let _ = fs::remove_file(&tmp_out);
             return Err(err);
         }
 
-        if let Err(source) = fs::rename(&tmp_mp4, out_mp4) {
-            let _ = fs::remove_file(&tmp_mp4);
+        if let Err(source) = fs::rename(&tmp_out, out_path) {
+            let _ = fs::remove_file(&tmp_out);
             return Err(VoxdubError::Io {
-                path: out_mp4.to_path_buf(),
+                path: out_path.to_path_buf(),
                 source,
             });
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputContainerFormat {
+    Mp4,
+    Mp3,
+    Wav,
+}
+
+fn detect_output_format(out_path: &Path) -> OutputContainerFormat {
+    match out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp3") => OutputContainerFormat::Mp3,
+        Some("wav") => OutputContainerFormat::Wav,
+        _ => OutputContainerFormat::Mp4,
     }
 }
 

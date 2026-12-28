@@ -22,6 +22,7 @@ struct CallCounters {
     probe: usize,
     demux: usize,
     mix: usize,
+    mix_durations_ms: Vec<u64>,
     mux: usize,
     separate: usize,
     separate_requests: Vec<SeparateRequest>,
@@ -65,9 +66,13 @@ impl MediaEngine for FakeMedia {
         _background_wav: &Path,
         _synthesized_segments: &[TranscriptSegment],
         out_wav: &Path,
-        _total_duration_ms: u64,
+        total_duration_ms: u64,
     ) -> Result<()> {
-        self.counters.lock().unwrap().mix += 1;
+        {
+            let mut c = self.counters.lock().unwrap();
+            c.mix += 1;
+            c.mix_durations_ms.push(total_duration_ms);
+        }
         if let Some(p) = out_wav.parent() {
             fs::create_dir_all(p).unwrap();
         }
@@ -367,6 +372,7 @@ fn make_request(
             attested_at_utc: "2026-12-27T08:30:00Z".to_string(),
             method: AttestationMethod::CliFlag,
         },
+        preview_seconds: None,
         output_video_path: out,
     }
 }
@@ -1079,5 +1085,72 @@ async fn auto_mapping_filters_quiet_tail_fragments_and_reuses_source_media_acros
         assert_eq!(c.separate, sep_after_1, "must reuse cached source Demucs stems across LLM changes");
         assert_eq!(c.transcribe, tx_after_1, "must reuse cached source WhisperX transcript across LLM changes");
     }
+    store.close().await;
+}
+
+#[tokio::test]
+async fn preview_seconds_filters_segments_to_window_and_caps_mix_duration() {
+    let tmp = TempDir::new().unwrap();
+    let (src, refs, _out) = build_fixture_files(tmp.path());
+    let out_mp3 = tmp.path().join("output/preview.mp3");
+    let out_mp4 = tmp.path().join("output/preview.mp4");
+    let store = JobStore::open(&tmp.path().join("data")).await.unwrap();
+    let counters = Arc::new(Mutex::new(CallCounters::default()));
+    let media = FakeMedia {
+        counters: counters.clone(),
+    };
+    let sidecar = FakeSidecar {
+        counters: counters.clone(),
+        fail_translate_once: Arc::new(Mutex::new(false)),
+    };
+    let orchestrator = DubOrchestrator::new(store.clone(), &media, &sidecar);
+
+    // Rejects preview_seconds = Some(0)
+    let mut zero_req = make_request(src.clone(), refs.clone(), out_mp3.clone(), true);
+    zero_req.preview_seconds = Some(0);
+    let err = orchestrator.run(zero_req).await.unwrap_err();
+    assert!(matches!(err, VoxdubError::InvalidInput(_)));
+
+    // FakeSidecar emits segments at start_ms = 100..1300, 1300..2400, 2500..2950 and probe duration = 3000ms.
+    // Setting preview_seconds = Some(2) (2000 ms) must:
+    // - filter out seg_03 (start_ms = 2500),
+    // - clamp seg_02.end_ms to 2000 (duration_budget_ms = 700),
+    // - synthesize only 2 segments,
+    // - cap assemble_and_mix_dub total_duration_ms to 2000ms!
+    let mut req = make_request(src.clone(), refs.clone(), out_mp3.clone(), true);
+    req.preview_seconds = Some(2);
+    let manifest = orchestrator.run(req.clone()).await.unwrap();
+    assert_eq!(manifest.current_step, DagStep::Completed);
+    assert!(out_mp3.exists());
+
+    {
+        let c = counters.lock().unwrap();
+        assert_eq!(c.translate_requests.len(), 1);
+        assert_eq!(c.translate_requests[0].segments.len(), 2);
+        assert_eq!(c.translate_requests[0].segments[1].end_ms, 2000);
+        assert_eq!(c.translate_requests[0].segments[1].duration_budget_ms, 700);
+        assert_eq!(
+            c.synthesize.len(),
+            2,
+            "preview_seconds=2 must synthesize only segments starting before 2000 ms"
+        );
+        assert_eq!(c.mix_durations_ms, vec![2000]);
+        assert_eq!(c.mux, 1);
+    }
+
+    // Re-running the same 2s preview with a different output extension (preview.mp4)
+    // must skip translation & TTS and re-run ONLY MixedAndMuxed!
+    let mut req_mp4 = req;
+    req_mp4.output_video_path = out_mp4.clone();
+    let manifest2 = orchestrator.run(req_mp4).await.unwrap();
+    assert_eq!(manifest2.current_step, DagStep::Completed);
+    assert!(out_mp4.exists());
+    {
+        let c = counters.lock().unwrap();
+        assert_eq!(c.translate, 1, "must skip translation when exporting new container");
+        assert_eq!(c.synthesize.len(), 2, "must skip TTS when exporting new container");
+        assert_eq!(c.mux, 2, "must run mux to produce new preview.mp4 output");
+    }
+
     store.close().await;
 }

@@ -22,6 +22,7 @@ fn base_inputs() -> JobIdInputs {
             bible_model: "qwen2.5:14b".to_string(),
             translate_model: "qwen2.5:14b".to_string(),
         },
+        preview_seconds: None,
     }
 }
 
@@ -94,6 +95,15 @@ fn compute_job_id_changes_when_any_hashed_dimension_changes() {
     let mut diff_asr = base_inputs();
     diff_asr.asr_engine = "vad_stub".to_string();
     assert_ne!(baseline, compute_job_id(&diff_asr));
+
+    let mut diff_preview_60 = base_inputs();
+    diff_preview_60.preview_seconds = Some(60);
+    let preview_60_id = compute_job_id(&diff_preview_60);
+    assert_ne!(baseline, preview_60_id);
+
+    let mut diff_preview_120 = base_inputs();
+    diff_preview_120.preview_seconds = Some(120);
+    assert_ne!(preview_60_id, compute_job_id(&diff_preview_120));
 }
 
 #[test]

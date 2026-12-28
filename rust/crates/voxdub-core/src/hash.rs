@@ -19,6 +19,7 @@ pub struct JobIdInputs {
     pub asr_engine: String,
     pub tts_engine: String,
     pub llm_config: LlmJobConfig,
+    pub preview_seconds: Option<u64>,
 }
 
 fn update_length_prefixed(hasher: &mut Sha256, value: &str) {
@@ -55,6 +56,10 @@ pub fn compute_job_id(inputs: &JobIdInputs) -> String {
     update_length_prefixed(&mut hasher, inputs.llm_config.backend.as_str());
     update_length_prefixed(&mut hasher, &inputs.llm_config.bible_model);
     update_length_prefixed(&mut hasher, &inputs.llm_config.translate_model);
+    if let Some(secs) = inputs.preview_seconds {
+        hasher.update([1_u8]);
+        hasher.update(secs.to_le_bytes());
+    }
 
     let digest = hasher.finalize();
     hex::encode(&digest[..16])

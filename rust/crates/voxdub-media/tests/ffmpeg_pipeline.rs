@@ -490,3 +490,38 @@ async fn overlong_line_compresses_smoothly_without_chopping_final_word() {
         "final word (1500Hz) was chopped off instead of smoothly compressed! mag_1500={mag_1500:.1}"
     );
 }
+
+#[tokio::test]
+async fn mux_with_provenance_exports_mp3_and_wav_audio_only_outputs() {
+    let tmp = TempDir::new().unwrap();
+    let source_mp4 = tmp.path().join("src_2s.mp4");
+    generate_synthetic_mp4(&source_mp4, 2);
+    let mix_wav = tmp.path().join("mix_2s.wav");
+    write_fast_pcm16_wav(&mix_wav, 48000, 2000, 440.0);
+
+    let engine = FfmpegMediaEngine::default();
+    let prov = ProvenanceMetadata {
+        job_id: "job_audio_preview".to_string(),
+        source_lang: "en".to_string(),
+        target_lang: "el".to_string(),
+        tts_engine: "chatterbox".to_string(),
+    };
+
+    let out_mp3 = tmp.path().join("preview.mp3");
+    engine
+        .mux_with_provenance(&source_mp4, &mix_wav, &out_mp3, &prov)
+        .await
+        .expect("MP3 audio-only export must succeed");
+    let mp3_probe = engine.probe_media(&out_mp3).await.unwrap();
+    assert!(!mp3_probe.has_video, "MP3 preview must not contain a video stream");
+    assert!(mp3_probe.has_audio, "MP3 preview must contain an audio stream");
+
+    let out_wav = tmp.path().join("preview.wav");
+    engine
+        .mux_with_provenance(&source_mp4, &mix_wav, &out_wav, &prov)
+        .await
+        .expect("WAV audio-only export must succeed");
+    let wav_probe = engine.probe_media(&out_wav).await.unwrap();
+    assert!(!wav_probe.has_video, "WAV preview must not contain a video stream");
+    assert!(wav_probe.has_audio, "WAV preview must contain an audio stream");
+}

@@ -1059,3 +1059,103 @@ async fn full_e2e_dub_run_spawning_real_python_uv_sidecar() {
     );
     assert!(out_mp4.exists(), "dubbed output mp4 must be created");
 }
+
+#[tokio::test]
+async fn dub_run_preview_seconds_exports_audio_only_mp3_with_provenance_tags() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_mp4 = tmp.path().join("en_source.mp4");
+    let ref1_mp4 = tmp.path().join("el_ref1.mp4");
+    let out_mp3 = tmp.path().join("preview/dubbed_preview.mp3");
+    let data_dir = tmp.path().join("voxdub_data");
+
+    generate_synthetic_mp4(&src_mp4, 3, 440);
+    generate_synthetic_mp4(&ref1_mp4, 2, 523);
+
+    let (addr, server, stats) = start_configurable_mock_sidecar(true).await;
+    let sidecar_url = format!("http://{addr}");
+
+    // Mock sidecar emits seg_001 (200..1400ms) and seg_002 (1600..2500ms).
+    // With --preview-seconds 1 (1000ms), only seg_001 starts < 1000ms, and output is a 1s audio-only MP3!
+    let dub_output = tokio::process::Command::new(voxdub_bin())
+        .args([
+            "dub",
+            "run",
+            "--source",
+            src_mp4.to_str().unwrap(),
+            "--refs",
+            ref1_mp4.to_str().unwrap(),
+            "--preview-seconds",
+            "1",
+            "-o",
+            out_mp3.to_str().unwrap(),
+            "--separate-engine",
+            "dsp-stub",
+            "--diarize-engine",
+            "vad-stub",
+            "--asr-engine",
+            "vad-stub",
+            "--tts-engine",
+            "mock",
+            "--llm-backend",
+            "stub",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--sidecar-url",
+            &sidecar_url,
+            "--attest-rights",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("voxdub dub run --preview-seconds must execute");
+
+    assert!(
+        dub_output.status.success(),
+        "preview dub run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dub_output.stdout),
+        String::from_utf8_lossy(&dub_output.stderr)
+    );
+    assert!(out_mp3.exists(), "preview.mp3 must exist");
+    assert_eq!(
+        stats.synthesize.load(Ordering::SeqCst),
+        1,
+        "--preview-seconds 1 must synthesize only the 1 segment starting in [0, 1000ms)"
+    );
+
+    let ffprobe_out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(&out_mp3)
+        .output()
+        .unwrap();
+    assert!(ffprobe_out.status.success());
+    let probe_json: serde_json::Value = serde_json::from_slice(&ffprobe_out.stdout).unwrap();
+    let streams = probe_json["streams"].as_array().unwrap();
+    assert!(
+        !streams.iter().any(|s| s["codec_type"] == "video"),
+        "preview.mp3 must be audio-only"
+    );
+    assert!(
+        streams
+            .iter()
+            .any(|s| s["codec_type"] == "audio" && s["codec_name"] == "mp3"),
+        "preview.mp3 must contain an mp3 audio stream"
+    );
+    let dur_s: f64 = probe_json["format"]["duration"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (0.8..=1.3).contains(&dur_s),
+        "preview.mp3 duration should be ~1.0s, got {dur_s}"
+    );
+
+    server.abort();
+}

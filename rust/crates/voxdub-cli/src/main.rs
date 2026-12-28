@@ -186,9 +186,13 @@ struct DubRunArgs {
     #[arg(long, default_value = "el")]
     target_lang: String,
 
-    /// Output dubbed MP4 path
+    /// Output dubbed media path (.mp4 video, or audio-only .mp3 / .wav preview)
     #[arg(short = 'o', long, required = true)]
     output: PathBuf,
+
+    /// Optional preview duration window in seconds (translates, synthesizes, and mixes only 0..N seconds)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    preview_seconds: Option<u64>,
 
     /// Stem separation engine
     #[arg(long, value_enum, default_value = "demucs")]
@@ -810,11 +814,20 @@ async fn execute_dub_run(args: DubRunArgs) -> anyhow::Result<()> {
         return Err(err);
     }
 
-    eprintln!(
-        "[voxdub] Preparing dubbing job (1 source video, {} reference video(s), series: {})...",
-        reference_video_paths.len(),
-        args.series.as_deref().unwrap_or("auto")
-    );
+    if let Some(secs) = args.preview_seconds {
+        eprintln!(
+            "[voxdub] Preparing {secs}s preview dubbing job (1 source video, {} reference video(s), series: {}, output: {})...",
+            reference_video_paths.len(),
+            args.series.as_deref().unwrap_or("auto"),
+            output_video_path.display()
+        );
+    } else {
+        eprintln!(
+            "[voxdub] Preparing dubbing job (1 source video, {} reference video(s), series: {})...",
+            reference_video_paths.len(),
+            args.series.as_deref().unwrap_or("auto")
+        );
+    }
 
     let media = FfmpegMediaEngine::default();
     let mut orchestrator = DubOrchestrator::new(store.clone(), &media, sidecar_mgr.client())
@@ -867,6 +880,7 @@ async fn execute_dub_run(args: DubRunArgs) -> anyhow::Result<()> {
             translate_model: args.translate_model,
         },
         attestation,
+        preview_seconds: args.preview_seconds,
         output_video_path,
     };
 

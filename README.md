@@ -82,6 +82,19 @@ export HF_TOKEN="hf_your_token_here"
 ```
 *(Add `--interactive-map` to pause right after English transcription and review/override speaker assignments in the terminal before translation and TTS begin.)*
 
+#### Fast Audio-Only Preview (`--preview-seconds` + `.mp3` / `.wav`)
+Audition a 60-second Greek dubbing mix (translating and synthesizing only the lines in the first 60 seconds and skipping video muxing) before running a full 20-minute episode:
+
+```bash
+./rust/target/release/voxdub dub run \
+  --source ~/Downloads/en.mp4 \
+  --refs ~/Downloads/gr1.mp4 ~/Downloads/gr2.mp4 ~/Downloads/gr3.mp4 ~/Downloads/gr4.mp4 \
+  --target-lang el \
+  --tts-engine chatterbox \
+  --preview-seconds 60 \
+  -o ~/Downloads/preview_gr.mp3
+```
+
 ### 2. Reusable Series Profile (`voxdub profile`)
 Build the series voice bank + editable `style_guide.json` once, then dub any number of English episodes without re-processing the reference videos:
 

@@ -39,6 +39,7 @@ pub struct DubJobRequest {
     pub tts_engine: String,
     pub llm_config: LlmJobConfig,
     pub attestation: RightsAttestation,
+    pub preview_seconds: Option<u64>,
     pub output_video_path: PathBuf,
 }
 
@@ -387,6 +388,11 @@ impl<'a> DubOrchestrator<'a> {
         if !req.attestation.attested {
             return Err(VoxdubError::RightsNotAttested);
         }
+        if req.preview_seconds == Some(0) {
+            return Err(VoxdubError::InvalidInput(
+                "--preview-seconds must be greater than 0".to_string(),
+            ));
+        }
 
         req.separate_engine = normalize_engine_name(&req.separate_engine);
         req.diarize_engine = normalize_engine_name(&req.diarize_engine);
@@ -432,6 +438,7 @@ impl<'a> DubOrchestrator<'a> {
             asr_engine: req.asr_engine.clone(),
             tts_engine: req.tts_engine.clone(),
             llm_config: req.llm_config.clone(),
+            preview_seconds: req.preview_seconds,
         });
 
         let job_dir = self.store.job_dir(&job_id);
@@ -462,7 +469,11 @@ impl<'a> DubOrchestrator<'a> {
 
         let mut force_downstream = false;
         for step in DagStep::ORDERED_PIPELINE {
-            if !force_downstream && self.can_skip_step(&job_id, step).await? {
+            if !force_downstream
+                && self
+                    .can_skip_step(&job_id, step, &req.output_video_path)
+                    .await?
+            {
                 if let Some(done_rec) = self.store.get_step(&job_id, step).await? {
                     manifest.steps.insert(step, done_rec);
                     manifest.current_step = step;
@@ -596,12 +607,23 @@ impl<'a> DubOrchestrator<'a> {
         Ok(false)
     }
 
-    async fn can_skip_step(&self, job_id: &str, step: DagStep) -> Result<bool> {
+    async fn can_skip_step(
+        &self,
+        job_id: &str,
+        step: DagStep,
+        expected_output_path: &Path,
+    ) -> Result<bool> {
         let Some(rec) = self.store.get_step(job_id, step).await? else {
             return Ok(false);
         };
         if rec.status != StepStatus::Completed || rec.artifact_paths.is_empty() {
             return Ok(false);
+        }
+        if matches!(step, DagStep::MixedAndMuxed | DagStep::Completed) {
+            let expected = expected_output_path.to_string_lossy();
+            if !rec.artifact_paths.iter().any(|p| p == expected.as_ref()) {
+                return Ok(false);
+            }
         }
         Ok(rec.artifact_paths.iter().all(|p| Path::new(p).exists()))
     }
@@ -973,8 +995,26 @@ impl<'a> DubOrchestrator<'a> {
                 ])
             }
             DagStep::Translated => {
-                let source_segments: Vec<TranscriptSegment> =
+                let mut source_segments: Vec<TranscriptSegment> =
                     read_json_file(&job_dir.join("source_segments.json"))?;
+                if let Some(secs) = req.preview_seconds {
+                    let limit_ms = secs.saturating_mul(1000);
+                    source_segments.retain(|seg| seg.start_ms < limit_ms);
+                    for seg in &mut source_segments {
+                        if seg.end_ms > limit_ms {
+                            seg.end_ms = limit_ms.max(seg.start_ms + 1);
+                        }
+                        seg.duration_budget_ms = seg.end_ms.saturating_sub(seg.start_ms).max(1);
+                    }
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Preview window (0..{secs}s): translating {} dialogue line(s)...",
+                            source_segments.len()
+                        ),
+                    );
+                }
                 let shared_guide_path = self.store.profile_dir(series_id).join("style_guide.json");
                 let style_guide: SeriesStyleGuide = if shared_guide_path.exists() {
                     let latest = read_json_file(&shared_guide_path)?;
@@ -1108,7 +1148,14 @@ impl<'a> DubOrchestrator<'a> {
 
                 let probe = self.media.probe_media(&req.source_video_path).await?;
                 let max_seg_end = segments.iter().map(|s| s.end_ms).max().unwrap_or(0);
-                let total_duration_ms = probe.duration_ms.max(max_seg_end).max(100);
+                let full_duration_ms = probe.duration_ms.max(max_seg_end).max(100);
+                let total_duration_ms = match req.preview_seconds {
+                    Some(secs) => {
+                        let limit_ms = secs.saturating_mul(1000).max(100);
+                        full_duration_ms.min(limit_ms).max(100)
+                    }
+                    None => full_duration_ms,
+                };
 
                 let dubbed_mix_wav = job_dir.join("dubbed_mix.wav");
                 self.media
