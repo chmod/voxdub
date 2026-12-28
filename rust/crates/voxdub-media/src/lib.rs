@@ -21,15 +21,41 @@ pub fn compute_bounded_atempo(actual_ms: u64, budget_ms: u64) -> Option<f64> {
     Some(ratio.clamp(1.0, 1.20))
 }
 
-fn compute_slot_atempo(actual_ms: u64, budget_ms: u64, max_slot_ms: u64) -> Option<f64> {
-    let target_ms = budget_ms.min(max_slot_ms).max(1);
-    if actual_ms <= target_ms {
+fn compute_slot_atempo(actual_samples: usize, target_samples: usize, avail_samples: usize) -> Option<f64> {
+    let safe_avail = avail_samples.max(1);
+    let safe_target = target_samples.min(safe_avail).max(1);
+    if actual_samples <= safe_target {
         return None;
     }
-    let ratio = (actual_ms as f64) / (target_ms as f64);
-    // Allow up to 1.35x pitch-preserving correlation-locked WSOLA speedup when needed to avoid bleeding into next line
-    let ceiling = if actual_ms > max_slot_ms { 1.35 } else { 1.22 };
-    Some(ratio.clamp(1.0, ceiling))
+    if actual_samples > safe_avail {
+        // Compress smoothly so 100% of the final word fits before the next line WITHOUT ever truncating mid-word!
+        let needed = (actual_samples as f64) / (safe_avail as f64);
+        Some(needed.clamp(1.01, 3.20))
+    } else {
+        // Fits inside the silent gap after this line; apply only a gentle <=1.18x tighten toward lip budget
+        let gentle = ((actual_samples as f64) / (safe_target as f64)).sqrt();
+        Some(gentle.clamp(1.01, 1.18))
+    }
+}
+
+/// Multi-pass correlation-locked WSOLA: splits >1.38x speedups into 2 or 3 gentle passes
+/// so pitch, consonants, and final syllables stay crisp and whole without ever cutting words.
+fn compress_speech_preserving_all_words(samples: &[f32], factor: f64, sample_rate: u32) -> Vec<f32> {
+    if factor <= 1.005 || samples.len() < 256 {
+        return samples.to_vec();
+    }
+    if factor <= 1.38 {
+        return time_compress_wsola(samples, factor, sample_rate);
+    }
+    if factor <= 1.95 {
+        let half = factor.sqrt();
+        let pass1 = time_compress_wsola(samples, half, sample_rate);
+        return time_compress_wsola(&pass1, half, sample_rate);
+    }
+    let third = factor.cbrt();
+    let pass1 = time_compress_wsola(samples, third, sample_rate);
+    let pass2 = time_compress_wsola(&pass1, third, sample_rate);
+    time_compress_wsola(&pass2, third, sample_rate)
 }
 
 fn next_media_tmp_path(target: &Path, suffix_ext: &str) -> Result<PathBuf> {
@@ -249,9 +275,13 @@ impl MediaEngine for FfmpegMediaEngine {
             .collect();
         ordered_segs.sort_by_key(|s| (s.start_ms, s.end_ms));
 
+        let min_gap_samples = ((20_u128 * TARGET_SR as u128) / 1000) as usize;
+        let max_early_onset_samples = ((180_u128 * TARGET_SR as u128) / 1000) as usize;
+        let mut prev_placed_end_sample: usize = 0;
+
         for (idx, seg) in ordered_segs.iter().enumerate() {
             let wav_path = Path::new(seg.synthesized_wav_path.as_deref().unwrap());
-            let (mut mono_48k, actual_ms) = match read_wav_mono_48k(wav_path) {
+            let (mut mono_48k, _actual_ms) = match read_wav_mono_48k(wav_path) {
                 Ok(decoded) => decoded,
                 Err(_) => self.decode_fallback_mono_48k(wav_path).await?,
             };
@@ -259,28 +289,49 @@ impl MediaEngine for FfmpegMediaEngine {
                 continue;
             }
 
-            let next_start_ms = ordered_segs.get(idx + 1).map(|next| next.start_ms);
-            let max_slot_ms = match next_start_ms {
-                Some(ns) if ns > seg.start_ms + 30 => ns - seg.start_ms - 25,
-                Some(ns) if ns > seg.start_ms => (ns - seg.start_ms).max(1),
-                _ => safe_total_ms.saturating_sub(seg.start_ms).max(1),
+            let nominal_start = ((seg.start_ms as u128 * TARGET_SR as u128) / 1000) as usize;
+            if nominal_start >= total_samples {
+                continue;
+            }
+            let budget_samples = ((seg.duration_budget_ms as u128 * TARGET_SR as u128) / 1000)
+                .max(1) as usize;
+
+            let next_nominal_start = ordered_segs
+                .get(idx + 1)
+                .map(|next| ((next.start_ms as u128 * TARGET_SR as u128) / 1000) as usize)
+                .unwrap_or(total_samples);
+
+            // If this line is longer than its nominal window AND there is free silence before nominal_start,
+            // allow pulling onset up to 180 ms earlier (never closer than 20 ms after prev_placed_end_sample).
+            let earliest_allowed = if prev_placed_end_sample == 0 {
+                0
+            } else {
+                prev_placed_end_sample + min_gap_samples
+            };
+            let start_sample = if mono_48k.len() > budget_samples && nominal_start > earliest_allowed {
+                let extra_needed = mono_48k.len() - budget_samples;
+                let pull = extra_needed
+                    .min(max_early_onset_samples)
+                    .min(nominal_start - earliest_allowed);
+                nominal_start - pull
+            } else {
+                nominal_start.max(earliest_allowed.min(nominal_start))
             };
 
-            if let Some(factor) = compute_slot_atempo(actual_ms, seg.duration_budget_ms, max_slot_ms)
+            let hard_end_limit = next_nominal_start
+                .saturating_sub(min_gap_samples)
+                .max(start_sample + 1)
+                .min(total_samples);
+            let avail_samples = hard_end_limit.saturating_sub(start_sample).max(1);
+
+            if let Some(factor) = compute_slot_atempo(mono_48k.len(), budget_samples, avail_samples)
             {
-                mono_48k = time_compress_wsola(&mono_48k, factor, TARGET_SR);
+                mono_48k = compress_speech_preserving_all_words(&mono_48k, factor, TARGET_SR);
             }
 
-            // Hard zero-overlap guard: never allow any line to bleed past max_slot_ms into the next speaker's line!
-            let max_slot_samples = ((max_slot_ms as u128 * TARGET_SR as u128) / 1000).max(1) as usize;
-            if mono_48k.len() > max_slot_samples {
-                mono_48k.truncate(max_slot_samples);
-                let fade = ((TARGET_SR as usize * 25) / 1000).min(mono_48k.len() / 2);
-                apply_cosine_fade_out(&mut mono_48k, fade);
-            } else {
-                let fade = ((TARGET_SR as usize * 10) / 1000).min(mono_48k.len() / 4);
-                apply_cosine_fade_out(&mut mono_48k, fade);
-            }
+            // Gentle 8 ms de-click fade at the tail WITHOUT truncating any spoken words!
+            let fade = ((TARGET_SR as usize * 8) / 1000).min(mono_48k.len() / 6);
+            apply_cosine_fade_out(&mut mono_48k, fade);
 
             // Per-line broadcast loudness normalization (-17.5 dBFS normal / -22.5 dBFS whisper)
             let target_db = if seg.emotion == EmotionTag::Whisper {
@@ -290,14 +341,11 @@ impl MediaEngine for FfmpegMediaEngine {
             };
             normalize_clip_rms_in_place(&mut mono_48k, target_db, -1.5);
 
-            let start_sample = ((seg.start_ms as u128 * TARGET_SR as u128) / 1000) as usize;
-            if start_sample >= total_samples {
-                continue;
-            }
             let copy_len = mono_48k.len().min(total_samples - start_sample);
             for i in 0..copy_len {
                 dialogue_timeline[start_sample + i] += mono_48k[i];
             }
+            prev_placed_end_sample = start_sample + copy_len;
             placed_any = true;
         }
 

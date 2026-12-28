@@ -21,6 +21,15 @@ from voxdub_sidecar.models import (
 )
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
+_GREEK_SYLLABLE_RE = re.compile(
+    r"(?:ού|αί|εί|οί|υί|αύ|εύ|ου|αι|ει|οι|υι|αυ|ευ|[αεηιουωάέήίόύώϊϋΐΰ]|[aeiouy]+)",
+    re.IGNORECASE,
+)
+
+
+def count_greek_syllables(text: str) -> int:
+    """Estimate spoken Greek (or Latin fallback) syllable nuclei count for dubbing duration checks."""
+    return len(_GREEK_SYLLABLE_RE.findall(text))
 
 _BIBLE_SAMPLE_LIMIT = 120
 _BIBLE_MAX_SPEAKERS = 16
@@ -583,6 +592,12 @@ class OpenAICompatibleLLMAdapter:
                 preceding_context=preceding_context,
                 batch_items=batch_items,
             )
+            batch_map = self._maybe_shorten_overlong_items(
+                model=model,
+                target_lang=target_lang,
+                batch_items=batch_items,
+                batch_map=batch_map,
+            )
             translated_by_id.update(batch_map)
             for item in batch_items:
                 sid = item["segment_id"]
@@ -604,3 +619,70 @@ class OpenAICompatibleLLMAdapter:
                 seg.model_copy(update={"translated_text": translated_by_id[seg.segment_id]})
             )
         return output
+
+    def _maybe_shorten_overlong_items(
+        self,
+        *,
+        model: str,
+        target_lang: str,
+        batch_items: list[dict[str, Any]],
+        batch_map: dict[str, str],
+    ) -> dict[str, str]:
+        overlong: list[dict[str, Any]] = []
+        for item in batch_items:
+            sid = item["segment_id"]
+            cand = batch_map.get(sid, "")
+            syllables = count_greek_syllables(cand)
+            ceiling = int(item.get("target_syllable_ceiling") or 8)
+            if syllables > max(ceiling + 3, int(round(ceiling * 1.28))):
+                overlong.append(
+                    {
+                        "segment_id": sid,
+                        "source_text": item["source_text"],
+                        "draft_translation": cand,
+                        "current_syllables": syllables,
+                        "target_syllable_ceiling": ceiling,
+                        "max_words": item.get("max_words", 4),
+                    }
+                )
+
+        if not overlong:
+            return batch_map
+
+        shorten_ids = [x["segment_id"] for x in overlong]
+        shorten_sys = (
+            f"You are a cartoon dubbing script editor shortening overlong '{target_lang}' lines so they fit character lip timing. "
+            "Rephrase each draft_translation into shorter, natural, complete everyday spoken words (at or below max_words and target_syllable_ceiling) "
+            "preserving the meaning. NEVER abbreviate or cut words in half — always write complete grammatical words. "
+            'Return ONLY JSON: {"translations": [{"segment_id": "...", "translated_text": "..."}]}.'
+        )
+        try:
+            raw = self._chat_completion(
+                model=model,
+                messages=[
+                    {"role": "system", "content": shorten_sys},
+                    {"role": "user", "content": json.dumps({"overlong_segments": overlong}, ensure_ascii=False)},
+                ],
+                step="translate",
+                response_format=_build_translate_response_format(shorten_ids),
+            )
+            parsed = _extract_json_payload(raw, step="translate")
+            items = parsed.get("translations") if isinstance(parsed, dict) else parsed
+            if isinstance(items, list):
+                updated = dict(batch_map)
+                for entry in items:
+                    if isinstance(entry, dict):
+                        sid = entry.get("segment_id")
+                        txt = entry.get("translated_text")
+                        if (
+                            isinstance(sid, str)
+                            and sid in updated
+                            and isinstance(txt, str)
+                            and txt.strip()
+                            and count_greek_syllables(txt.strip()) < count_greek_syllables(updated[sid])
+                        ):
+                            updated[sid] = txt.strip()
+                return updated
+        except Exception:
+            pass
+        return batch_map

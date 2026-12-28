@@ -1300,6 +1300,124 @@ def test_emotion_calibration_and_chatterbox_rms_normalization_and_word_budget(
     assert 2 <= sent_seg["max_words"] <= 4
 
 
+def test_greek_question_mark_norm_internal_pause_compaction_and_overlong_shortening(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from voxdub_sidecar.llm.openai_compat import (
+        OpenAICompatibleLLMAdapter,
+        count_greek_syllables,
+    )
+    from voxdub_sidecar.models import (
+        EmotionTag,
+        MappingTable,
+        SeriesStyleGuide,
+        TranscriptSegment,
+    )
+    from voxdub_sidecar.tts.chatterbox_adapter import (
+        normalize_speech_audio,
+        prepare_text_for_chatterbox,
+    )
+
+    # 1. Greek question marks (';' U+003B and ';' U+037E) MUST convert to '?' for target_lang='el'
+    # so chatterbox's punc_norm never turns them into trailing commas ','!
+    assert prepare_text_for_chatterbox("Αυγό και φασόλια;", "el") == "Αυγό και φασόλια?"
+    assert prepare_text_for_chatterbox("Τι έγινε\u037e", "el") == "Τι έγινε?"
+
+    # 2. Long internal dead pauses (e.g. 600ms of silence between two voiced bursts) get compacted
+    sr = 24000
+    t_burst = np.linspace(0.0, 0.4, int(0.4 * sr), endpoint=False)
+    burst = (0.15 * np.sin(2.0 * np.pi * 240.0 * t_burst)).astype(np.float32)
+    dead_gap = np.zeros(int(0.7 * sr), dtype=np.float32)
+    gappy = np.concatenate([burst, dead_gap, burst])
+    compacted = normalize_speech_audio(gappy, sample_rate=sr)
+    # 0.4s + 0.7s + 0.4s = 1.5s -> internal 0.7s dead gap must compact to <= 0.10s (total < 1.05s)
+    assert len(compacted) < int(1.05 * sr)
+
+    # 3. Overlong Greek translation (19 syllables for a 2.1s slot) triggers automatic brevity shortening call
+    assert count_greek_syllables("Ναι, συγνώμη, σήμερα είμαι λίγο καθυστερημένος.") >= 16
+    calls: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "translations": [
+                                            {
+                                                "segment_id": "s_long",
+                                                "translated_text": "Ναι, συγνώμη, σήμερα είμαι λίγο καθυστερημένος στη δουλειά μου.",
+                                            }
+                                        ]
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "translations": [
+                                        {
+                                            "segment_id": "s_long",
+                                            "translated_text": "Συγνώμη, άργησα λίγο.",
+                                        }
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    adapter = OpenAICompatibleLLMAdapter(
+        base_url="http://127.0.0.1:11434/v1",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    guide = SeriesStyleGuide(
+        series_id="s",
+        source_lang="en",
+        target_lang="el",
+        characters=[],
+        glossary=[],
+        general_tone_notes="",
+    )
+    segs = [
+        TranscriptSegment(
+            segment_id="s_long",
+            start_ms=15779,
+            end_ms=17779,
+            duration_budget_ms=2000,
+            source_speaker_cluster="SRC_SPK_01",
+            emotion=EmotionTag.NEUTRAL,
+            source_text="Sorry, I'm a bit late.",
+            translated_text=None,
+            synthesized_wav_path=None,
+        )
+    ]
+    res = adapter.translate_segments("en", "el", segs, guide, MappingTable(job_id="j", entries=[]), "ilsp/llama-krikri-8b-instruct")
+    assert len(calls) == 2
+    assert res[0].translated_text == "Συγνώμη, άργησα λίγο."
+
+
+
 
 
 

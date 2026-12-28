@@ -395,3 +395,98 @@ async fn zero_overlap_guard_wsola_and_stereo_output_prevent_simultaneous_voice_p
         .expect("audio stream");
     assert_eq!(audio_st["channels"].as_i64(), Some(2), "MP4 audio must be stereo (2 channels)");
 }
+
+#[tokio::test]
+async fn overlong_line_compresses_smoothly_without_chopping_final_word() {
+    let tmp = TempDir::new().unwrap();
+    let bg_wav = tmp.path().join("quiet_bg_4s.wav");
+    write_fast_pcm16_wav(&bg_wav, 48000, 4000, 100.0);
+
+    // Build a two-tone clip: first 1750ms = 500Hz, FINAL SYLLABLE (last 250ms = "-πές") = 1500Hz (2000ms total).
+    // Slot before seg_2 (start=1525ms) is ~1100ms (needs ~1.82x compression).
+    // With a 1.35x cap + `truncate`, 1750/1.35 = 1296ms > 1100ms, so 100% of the 1500Hz final syllable gets chopped off!
+    let sr: u32 = 24000;
+    let n1 = (sr as usize * 1750) / 1000;
+    let n2 = (sr as usize * 250) / 1000;
+    let total_n = n1 + n2;
+    let data_bytes = (total_n * 2) as u32;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16_u32.to_le_bytes());
+    buf.extend_from_slice(&1_u16.to_le_bytes());
+    buf.extend_from_slice(&1_u16.to_le_bytes());
+    buf.extend_from_slice(&sr.to_le_bytes());
+    buf.extend_from_slice(&(sr * 2).to_le_bytes());
+    buf.extend_from_slice(&2_u16.to_le_bytes());
+    buf.extend_from_slice(&16_u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..total_n {
+        let freq = if i < n1 { 500.0 } else { 1500.0 };
+        let t = (i as f64) / (sr as f64);
+        let s = ((2.0 * std::f64::consts::PI * freq * t).sin() * 10000.0) as i16;
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    let seg1_wav = tmp.path().join("two_word_clip.wav");
+    std::fs::write(&seg1_wav, &buf).unwrap();
+
+    let seg2_wav = tmp.path().join("next_clip.wav");
+    write_fast_pcm16_wav(&seg2_wav, 24000, 700, 900.0);
+
+    let segments = vec![
+        TranscriptSegment {
+            segment_id: "s1".to_string(),
+            start_ms: 400,
+            end_ms: 1450,
+            duration_budget_ms: 1050,
+            source_speaker_cluster: "SRC_SPK_01".to_string(),
+            emotion: EmotionTag::Neutral,
+            source_text: "Mr Elf takes a holiday".to_string(),
+            translated_text: Some("Ο κύριος Ξωτικός πάει διακοπές".to_string()),
+            synthesized_wav_path: Some(seg1_wav.to_string_lossy().into_owned()),
+        },
+        TranscriptSegment {
+            segment_id: "s2".to_string(),
+            start_ms: 1525,
+            end_ms: 2350,
+            duration_budget_ms: 825,
+            source_speaker_cluster: "SRC_SPK_01".to_string(),
+            emotion: EmotionTag::Neutral,
+            source_text: "Next".to_string(),
+            translated_text: Some("Επόμενο".to_string()),
+            synthesized_wav_path: Some(seg2_wav.to_string_lossy().into_owned()),
+        },
+    ];
+
+    let engine = FfmpegMediaEngine::default();
+    let mix_wav = tmp.path().join("no_cut_mix.wav");
+    engine
+        .assemble_and_mix_dub(&bg_wav, &segments, &mix_wav, 4000)
+        .await
+        .unwrap();
+
+    let raw = std::fs::read(&mix_wav).unwrap();
+    let data_pos = raw.windows(4).position(|w| w == b"data").unwrap() + 8;
+    let pcm: Vec<f64> = raw[data_pos..]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0)
+        .collect();
+
+    // Check [1100ms..1505ms] (the end of seg_1 BEFORE seg_2 starts at 1525ms):
+    // The 1500Hz final syllable MUST be present (proving it was smoothly compressed, NOT chopped off!)
+    let tail_slice = &pcm[(1100 * 48)..(1505 * 48)];
+    let mut re = 0.0;
+    let mut im = 0.0;
+    for (k, &x) in tail_slice.iter().enumerate() {
+        let ang = 2.0 * std::f64::consts::PI * 1500.0 * (k as f64) / 48000.0;
+        re += x * ang.cos();
+        im -= x * ang.sin();
+    }
+    let mag_1500 = (re * re + im * im).sqrt();
+    assert!(
+        mag_1500 > 200.0,
+        "final word (1500Hz) was chopped off instead of smoothly compressed! mag_1500={mag_1500:.1}"
+    );
+}

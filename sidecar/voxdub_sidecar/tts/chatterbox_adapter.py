@@ -31,6 +31,78 @@ CHATTERBOX_EMOTION_PARAMS: dict[EmotionTag, dict[str, float]] = {
 }
 
 
+def prepare_text_for_chatterbox(text: str, target_lang: str) -> str:
+    """Normalize punctuation so Chatterbox `punc_norm` never turns Greek ';' into a trailing comma ','."""
+    cleaned = text.strip()
+    if not cleaned:
+        return cleaned
+    if target_lang.lower().startswith("el"):
+        # Standard Greek uses ';' (U+003B) or ';' (U+037E) as its question mark,
+        # whereas Chatterbox's English `punc_norm` replaces ';' with ',' (causing post-comma babble!).
+        cleaned = cleaned.replace("\u037e", "?").replace(";", "?")
+    return cleaned
+
+
+def _compact_internal_dead_pauses(
+    arr: np.ndarray,
+    *,
+    sample_rate: int,
+    gate: float,
+    max_pause_ms: int = 75,
+    trigger_pause_ms: int = 150,
+) -> np.ndarray:
+    """Shorten unnatural mid-utterance dead pauses (>150 ms below gate) down to 75 ms with 10 ms crossfade."""
+    hop = max(32, int(0.01 * sample_rate))  # 10 ms hop
+    if arr.size <= hop * 16:
+        return arr
+
+    n_frames = (len(arr) + hop - 1) // hop
+    active = np.zeros(n_frames, dtype=bool)
+    for i in range(n_frames):
+        s = i * hop
+        e = min(len(arr), s + hop * 2)
+        rms = float(np.sqrt(np.mean(np.square(arr[s:e], dtype=np.float64))))
+        active[i] = rms >= gate
+
+    trigger_frames = max(2, trigger_pause_ms // 10)
+    keep_pause_samples = max(hop, int((max_pause_ms / 1000.0) * sample_rate))
+    fade_samples = min(keep_pause_samples // 2, max(16, int(0.008 * sample_rate)))
+
+    pieces: list[np.ndarray] = []
+    idx = 0
+    cursor_sample = 0
+    while idx < n_frames:
+        if active[idx]:
+            idx += 1
+            continue
+        run_start = idx
+        while idx < n_frames and not active[idx]:
+            idx += 1
+        run_len = idx - run_start
+        # Only compact internal pauses (strictly between active regions) exceeding trigger_frames
+        if run_start > 0 and idx < n_frames and run_len >= trigger_frames:
+            gap_start = run_start * hop
+            gap_end = min(len(arr), idx * hop)
+            if (gap_end - gap_start) > keep_pause_samples + fade_samples:
+                half_keep = keep_pause_samples // 2
+                left_end = min(len(arr), gap_start + half_keep)
+                right_start = max(left_end, gap_end - (keep_pause_samples - half_keep))
+                seg_left = arr[cursor_sample:left_end].copy()
+                if len(seg_left) > fade_samples > 1:
+                    seg_left[-fade_samples:] *= np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
+                pieces.append(seg_left)
+                cursor_sample = right_start
+                # Smooth fade-in applied at start of next piece via in-place ramp below
+    if not pieces:
+        return arr
+
+    tail = arr[cursor_sample:].copy()
+    if len(tail) > fade_samples > 1:
+        tail[:fade_samples] *= np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
+    pieces.append(tail)
+    return np.concatenate(pieces).astype(np.float32)
+
+
 def normalize_speech_audio(
     samples: np.ndarray,
     *,
@@ -39,7 +111,7 @@ def normalize_speech_audio(
     peak_limit_db: float = -1.5,
     trim_silence: bool = True,
 ) -> np.ndarray:
-    """Trim dead leading/trailing silence and RMS-normalize speech to `-18 dBFS` with soft peak limiting."""
+    """Trim dead leading/trailing silence, compact internal stalls, and RMS-normalize speech to `-18 dBFS`."""
     arr = np.squeeze(np.asarray(samples, dtype=np.float32))
     if arr.ndim > 1:
         arr = np.mean(arr, axis=-1).astype(np.float32)
@@ -56,14 +128,15 @@ def normalize_speech_audio(
         ends = np.minimum(starts + win, len(arr))
         frame_rms = np.sqrt(np.maximum(0.0, (csum[ends] - csum[starts]) / np.maximum(1, ends - starts)))
         peak_rms = float(np.max(frame_rms)) if frame_rms.size else 0.0
-        gate = max(10.0 ** (-46.0 / 20.0), peak_rms * 0.05)
+        gate = max(10.0 ** (-44.0 / 20.0), peak_rms * 0.055)
         active_idx = np.flatnonzero(frame_rms >= gate)
         if active_idx.size > 0:
-            margin = int(0.035 * sample_rate)
+            margin = int(0.040 * sample_rate)
             s_pos = max(0, int(starts[active_idx[0]]) - margin)
             e_pos = min(len(arr), int(ends[active_idx[-1]]) + margin)
             if e_pos > s_pos:
                 arr = arr[s_pos:e_pos]
+        arr = _compact_internal_dead_pauses(arr, sample_rate=sample_rate, gate=gate)
 
     rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
     if rms < 1e-6:
@@ -261,13 +334,14 @@ class ChatterboxMultilingualAdapter:
             self.load()
 
         params = CHATTERBOX_EMOTION_PARAMS[emotion]
+        synth_text = prepare_text_for_chatterbox(text, target_lang)
         if self._backend == "worker" and self._worker_cmd:
             return run_external_tts_worker(
                 engine_name=self.name,
                 worker_cmd=self._worker_cmd,
                 payload={
                     "engine": self.name,
-                    "text": text,
+                    "text": synth_text,
                     "target_lang": target_lang.lower(),
                     "ref_wav_path": str(ref_wav_path),
                     "emotion": emotion.value,
@@ -296,7 +370,7 @@ class ChatterboxMultilingualAdapter:
             else:
                 gen_kwargs["audio_prompt_path"] = ref_str
 
-            token_budget = estimate_multilingual_max_tokens(text)
+            token_budget = estimate_multilingual_max_tokens(synth_text)
             if self._backend == "mlx":
                 gen_kwargs["show_progress"] = False
                 gen_kwargs["max_new_tokens"] = token_budget
@@ -311,7 +385,7 @@ class ChatterboxMultilingualAdapter:
                 except (TypeError, ValueError):
                     pass
 
-            wav_obj = self._model.generate(text, **gen_kwargs)
+            wav_obj = self._model.generate(synth_text, **gen_kwargs)
             if hasattr(wav_obj, "detach"):
                 samples = wav_obj.detach().cpu().numpy()
             else:
