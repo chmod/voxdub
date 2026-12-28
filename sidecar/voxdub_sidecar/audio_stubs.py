@@ -107,34 +107,125 @@ def separate_vocals_and_background(
     output_dir: Path,
     *,
     step: str = "separate",
+    fft_block_size: int = 65536,
 ) -> tuple[Path, Path]:
-    """Separate input WAV into vocal-band stem and -9 dB attenuated complement background stem."""
-    data, sr = _read_audio_checked(input_wav_path, step=step)
-    num_samples, num_channels = data.shape
+    """Stream-separate WAV into vocal-band stem and -9 dB complement background using power-of-2 overlap-save FFT."""
+    if not input_wav_path.is_file():
+        raise SidecarError(
+            code="INPUT_FILE_NOT_FOUND",
+            step=step,
+            message=f"Audio file does not exist: {input_wav_path}",
+            status_code=404,
+            retriable=False,
+        )
+    try:
+        info = sf.info(str(input_wav_path))
+    except Exception as exc:
+        raise SidecarError(
+            code="INVALID_AUDIO_FILE",
+            step=step,
+            message=f"Failed to decode WAV file {input_wav_path}: {exc}",
+            status_code=400,
+            retriable=False,
+        ) from exc
 
-    mask = _build_vocal_bandpass_mask(num_samples, sr)[:, np.newaxis]
-    spectrum = np.fft.rfft(data, axis=0)
-    vocals = np.fft.irfft(spectrum * mask, n=num_samples, axis=0).astype(np.float32)
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise SidecarError(
+            code="EMPTY_AUDIO_FILE",
+            step=step,
+            message=f"Audio file contains zero samples: {input_wav_path}",
+            status_code=400,
+            retriable=False,
+        )
 
+    sr = int(info.samplerate)
+    num_channels = int(info.channels)
+    total_frames = int(info.frames)
+
+    # Power-of-2 overlap-save parameters (pad=2048 easily exceeds bandpass impulse length)
+    n_fft = max(8192, 1 << (int(fft_block_size) - 1).bit_length())
+    pad = min(2048, n_fft // 8)
+    valid_len = n_fft - 2 * pad
+
+    mask = _build_vocal_bandpass_mask(n_fft, sr)[:, np.newaxis]
     attenuation = float(10.0 ** (-9.0 / 20.0))
-    background = ((data - vocals) * attenuation).astype(np.float32)
 
-    vocals = np.clip(vocals, -1.0, 1.0)
-    background = np.clip(background, -1.0, 1.0)
-
-    if num_channels == 1:
-        vocals_out: np.ndarray = vocals[:, 0]
-        background_out: np.ndarray = background[:, 0]
-    else:
-        vocals_out = vocals
-        background_out = background
-
+    output_dir.mkdir(parents=True, exist_ok=True)
     stem = input_wav_path.stem
     vocals_path = output_dir / f"{stem}_vocals.wav"
     background_path = output_dir / f"{stem}_background.wav"
+    tmp_vocals = vocals_path.with_name(f".{vocals_path.stem}.tmp.{os.getpid()}.wav")
+    tmp_bg = background_path.with_name(f".{background_path.stem}.tmp.{os.getpid()}.wav")
 
-    atomic_write_wav(vocals_path, vocals_out, sr)
-    atomic_write_wav(background_path, background_out, sr)
+    try:
+        with (
+            sf.SoundFile(str(input_wav_path), mode="r") as src_f,
+            sf.SoundFile(
+                str(tmp_vocals),
+                mode="w",
+                samplerate=sr,
+                channels=num_channels,
+                format="WAV",
+                subtype="PCM_16",
+            ) as voc_f,
+            sf.SoundFile(
+                str(tmp_bg),
+                mode="w",
+                samplerate=sr,
+                channels=num_channels,
+                format="WAV",
+                subtype="PCM_16",
+            ) as bg_f,
+        ):
+            left_ctx = np.zeros((pad, num_channels), dtype=np.float32)
+            lookahead = src_f.read(pad, dtype="float32", always_2d=True)
+            pos = 0
+            while pos < total_frames:
+                want_main = min(valid_len, total_frames - pos)
+                need_from_file = max(0, (want_main + pad) - len(lookahead))
+                fresh = (
+                    src_f.read(need_from_file, dtype="float32", always_2d=True)
+                    if need_from_file > 0
+                    else np.empty((0, num_channels), dtype=np.float32)
+                )
+                combined = np.vstack((lookahead, fresh)) if len(fresh) > 0 else lookahead
+                curr_and_right = combined[: want_main + pad]
+                if len(curr_and_right) < want_main + pad:
+                    right_pad = np.zeros(
+                        (want_main + pad - len(curr_and_right), num_channels),
+                        dtype=np.float32,
+                    )
+                    curr_and_right = np.vstack((curr_and_right, right_pad))
+
+                block = np.zeros((n_fft, num_channels), dtype=np.float32)
+                block[:pad] = left_ctx
+                block[pad : pad + len(curr_and_right)] = curr_and_right
+
+                spectrum = np.fft.rfft(block, axis=0)
+                voc_block = np.fft.irfft(spectrum * mask, n=n_fft, axis=0).astype(np.float32)
+
+                raw_valid = block[pad : pad + want_main]
+                voc_valid = np.clip(voc_block[pad : pad + want_main], -1.0, 1.0)
+                bg_valid = np.clip((raw_valid - voc_valid) * attenuation, -1.0, 1.0)
+
+                voc_f.write(voc_valid)
+                bg_f.write(bg_valid)
+
+                if want_main >= pad:
+                    left_ctx = raw_valid[want_main - pad : want_main].copy()
+                else:
+                    left_ctx = np.vstack((left_ctx[want_main:], raw_valid))
+                lookahead = combined[want_main:]
+                pos += want_main
+
+        os.replace(tmp_vocals, vocals_path)
+        os.replace(tmp_bg, background_path)
+    finally:
+        if tmp_vocals.exists():
+            tmp_vocals.unlink(missing_ok=True)
+        if tmp_bg.exists():
+            tmp_bg.unlink(missing_ok=True)
+
     return vocals_path, background_path
 
 
@@ -165,21 +256,24 @@ def _detect_speech_windows_ms(
     min_window_ms: int = 180,
 ) -> list[tuple[int, int]]:
     total_ms = max(1, int(round(len(mono) * 1000.0 / sr)))
+    if len(mono) == 0:
+        return [(0, total_ms)]
+
     hop = max(1, int(round(0.02 * sr)))  # 20 ms hop
     win = max(hop, int(round(0.04 * sr)))  # 40 ms window
 
-    frame_dbs: list[float] = []
-    frame_starts: list[int] = []
-    for start in range(0, len(mono), hop):
-        chunk = mono[start : start + win]
-        rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64)))) if chunk.size else 0.0
-        frame_dbs.append(20.0 * math.log10(max(rms, 1e-7)))
-        frame_starts.append(start)
+    # O(N) vectorized prefix-sum RMS framing across arbitrarily long feature films
+    sq_csum = np.empty(len(mono) + 1, dtype=np.float64)
+    sq_csum[0] = 0.0
+    np.cumsum(np.square(mono, dtype=np.float64), out=sq_csum[1:])
 
-    if not frame_dbs:
+    frame_starts = np.arange(0, len(mono), hop, dtype=np.int64)
+    if frame_starts.size == 0:
         return [(0, total_ms)]
-
-    db_arr = np.asarray(frame_dbs, dtype=np.float64)
+    frame_ends = np.minimum(frame_starts + win, len(mono))
+    counts = np.maximum(1, frame_ends - frame_starts)
+    rms_arr = np.sqrt(np.maximum(0.0, (sq_csum[frame_ends] - sq_csum[frame_starts]) / counts))
+    db_arr = 20.0 * np.log10(np.maximum(rms_arr, 1e-7))
     peak_db = float(np.max(db_arr))
     if peak_db < -65.0:
         return [(0, total_ms)]

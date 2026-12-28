@@ -511,3 +511,67 @@ async fn resumes_cleanly_after_mid_dag_failure_and_regenerates_if_artifact_delet
 
     store.close().await;
 }
+
+#[tokio::test]
+async fn orchestrator_emits_step_and_substep_progress_events() {
+    use voxdub_core::{ProgressEvent, ProgressPhase};
+
+    let tmp = TempDir::new().unwrap();
+    let (src, refs, out) = build_fixture_files(tmp.path());
+    let store = JobStore::open(&tmp.path().join("data")).await.unwrap();
+    let counters = Arc::new(Mutex::new(CallCounters::default()));
+    let media = FakeMedia {
+        counters: counters.clone(),
+    };
+    let sidecar = FakeSidecar {
+        counters: counters.clone(),
+        fail_translate_once: Arc::new(Mutex::new(false)),
+    };
+
+    let events: Arc<Mutex<Vec<ProgressEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    let orchestrator = DubOrchestrator::new(store.clone(), &media, &sidecar).with_progress(
+        move |ev: ProgressEvent| {
+            events_sink.lock().unwrap().push(ev);
+        },
+    );
+
+    let req = make_request(src, refs, out, true);
+    let _ = orchestrator.run(req.clone()).await.unwrap();
+
+    {
+        let captured = events.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|e| e.step == DagStep::Separated && e.phase == ProgressPhase::Detail),
+            "must emit per-track detail events during separation"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|e| e.step == DagStep::Synthesized && e.phase == ProgressPhase::Detail),
+            "must emit per-segment detail events during synthesis"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|e| e.step == DagStep::Completed && e.phase == ProgressPhase::Completed),
+            "must emit final Completed event"
+        );
+    }
+
+    events.lock().unwrap().clear();
+    let _ = orchestrator.run(req).await.unwrap();
+    {
+        let cached_events = events.lock().unwrap();
+        assert!(
+            cached_events
+                .iter()
+                .any(|e| e.step == DagStep::Demuxed && e.phase == ProgressPhase::CachedSkip),
+            "second run must report CachedSkip for cached steps"
+        );
+    }
+
+    store.close().await;
+}

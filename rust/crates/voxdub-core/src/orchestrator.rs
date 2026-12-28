@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -38,10 +39,30 @@ struct SeparatedStemsIndex {
     ref_vocals_wav_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressPhase {
+    CachedSkip,
+    Started,
+    Detail,
+    Completed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProgressEvent {
+    pub step_index: usize,
+    pub total_steps: usize,
+    pub step: DagStep,
+    pub phase: ProgressPhase,
+    pub message: String,
+}
+
+type ProgressCallback<'a> = Box<dyn Fn(ProgressEvent) + Send + Sync + 'a>;
+
 pub struct DubOrchestrator<'a> {
     store: JobStore,
     media: &'a dyn MediaEngine,
     sidecar: &'a dyn SidecarApi,
+    progress_cb: Option<ProgressCallback<'a>>,
 }
 
 impl<'a> DubOrchestrator<'a> {
@@ -50,6 +71,33 @@ impl<'a> DubOrchestrator<'a> {
             store,
             media,
             sidecar,
+            progress_cb: None,
+        }
+    }
+
+    pub fn with_progress<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(ProgressEvent) + Send + Sync + 'a,
+    {
+        self.progress_cb = Some(Box::new(callback));
+        self
+    }
+
+    fn emit_progress(&self, step: DagStep, phase: ProgressPhase, message: impl Into<String>) {
+        if let Some(cb) = &self.progress_cb {
+            let total_steps = DagStep::ORDERED_PIPELINE.len();
+            let step_index = DagStep::ORDERED_PIPELINE
+                .iter()
+                .position(|s| *s == step)
+                .map(|i| i + 1)
+                .unwrap_or(total_steps);
+            cb(ProgressEvent {
+                step_index,
+                total_steps,
+                step,
+                phase,
+                message: message.into(),
+            });
         }
     }
 
@@ -108,9 +156,21 @@ impl<'a> DubOrchestrator<'a> {
                     manifest.steps.insert(step, done_rec);
                     manifest.current_step = step;
                 }
+                self.emit_progress(
+                    step,
+                    ProgressPhase::CachedSkip,
+                    format!("{} (cached checkpoint found — skipping)", step_label(step)),
+                );
                 continue;
             }
             force_downstream = true;
+
+            let step_started = Instant::now();
+            self.emit_progress(
+                step,
+                ProgressPhase::Started,
+                format!("Starting {}...", step_label(step)),
+            );
 
             let running_rec = StepRecord {
                 status: StepStatus::Running,
@@ -130,6 +190,8 @@ impl<'a> DubOrchestrator<'a> {
 
             match exec_res {
                 Ok(artifact_paths) => {
+                    let elapsed = step_started.elapsed().as_secs_f64();
+                    let artifact_count = artifact_paths.len();
                     let completed_rec = StepRecord {
                         status: StepStatus::Completed,
                         updated_at_utc: Utc::now().to_rfc3339(),
@@ -143,6 +205,16 @@ impl<'a> DubOrchestrator<'a> {
                     self.store
                         .record_step(&job_id, step, &completed_rec)
                         .await?;
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Completed,
+                        format!(
+                            "Finished {} in {:.1}s ({} artifact(s))",
+                            step_label(step),
+                            elapsed,
+                            artifact_count
+                        ),
+                    );
                 }
                 Err(err) => {
                     let failed_rec = StepRecord {
@@ -197,14 +269,32 @@ impl<'a> DubOrchestrator<'a> {
                 Ok(vec![manifest_path.to_string_lossy().into_owned()])
             }
             DagStep::Demuxed => {
-                let mut artifacts = Vec::with_capacity(1 + req.reference_video_paths.len());
+                let total_videos = 1 + req.reference_video_paths.len();
+                let mut artifacts = Vec::with_capacity(total_videos);
                 let src_wav = job_dir.join("source_raw.wav");
+                self.emit_progress(
+                    step,
+                    ProgressPhase::Detail,
+                    format!(
+                        "Demuxing source video (1/{total_videos}): {}",
+                        req.source_video_path.display()
+                    ),
+                );
                 self.media
                     .demux_to_wav(&req.source_video_path, &src_wav)
                     .await?;
                 artifacts.push(src_wav.to_string_lossy().into_owned());
 
                 for (idx, ref_video) in req.reference_video_paths.iter().enumerate() {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Demuxing reference video ({}/{total_videos}): {}",
+                            idx + 2,
+                            ref_video.display()
+                        ),
+                    );
                     let ref_wav = job_dir.join(format!("ref_{idx:02}_raw.wav"));
                     self.media.demux_to_wav(ref_video, &ref_wav).await?;
                     artifacts.push(ref_wav.to_string_lossy().into_owned());
@@ -212,8 +302,14 @@ impl<'a> DubOrchestrator<'a> {
                 Ok(artifacts)
             }
             DagStep::Separated => {
+                let total_tracks = 1 + req.reference_video_paths.len();
                 let src_raw = job_dir.join("source_raw.wav");
                 let src_stems_dir = job_dir.join("stems/source");
+                self.emit_progress(
+                    step,
+                    ProgressPhase::Detail,
+                    format!("Separating vocals & background on source track (1/{total_tracks})..."),
+                );
                 let src_sep = self
                     .sidecar
                     .separate(&SeparateRequest {
@@ -225,6 +321,14 @@ impl<'a> DubOrchestrator<'a> {
 
                 let mut ref_vocals = Vec::with_capacity(req.reference_video_paths.len());
                 for idx in 0..req.reference_video_paths.len() {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Separating vocals on reference track ({}/{total_tracks})...",
+                            idx + 2
+                        ),
+                    );
                     let ref_raw = job_dir.join(format!("ref_{idx:02}_raw.wav"));
                     let ref_stems_dir = job_dir.join(format!("stems/ref_{idx:02}"));
                     let ref_sep = self
@@ -397,6 +501,8 @@ impl<'a> DubOrchestrator<'a> {
                     source,
                 })?;
 
+                let total_segs = segments.len();
+                let synth_t0 = Instant::now();
                 let mut synth_wav_artifacts = Vec::new();
                 for (idx, seg) in segments.iter_mut().enumerate() {
                     let Some(profile) = select_character_for_segment(seg, &mapping, &bank) else {
@@ -418,6 +524,31 @@ impl<'a> DubOrchestrator<'a> {
                         seg.synthesized_wav_path = None;
                         continue;
                     }
+
+                    let elapsed_s = synth_t0.elapsed().as_secs_f64();
+                    let eta_note = if idx > 0 {
+                        let per_item = elapsed_s / (idx as f64);
+                        let rem = per_item * ((total_segs - idx) as f64);
+                        format!(", elapsed {:.1}s, ETA {:.0}s", elapsed_s, rem)
+                    } else if idx == 0 {
+                        " (first line loads/downloads TTS model if needed)".to_string()
+                    } else {
+                        String::new()
+                    };
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Synthesizing line {}/{} [{} | {:?} | {}..{} ms]{}",
+                            idx + 1,
+                            total_segs,
+                            profile.speaker_id,
+                            seg.emotion,
+                            seg.start_ms,
+                            seg.end_ms,
+                            eta_note
+                        ),
+                    );
 
                     let safe_id: String = seg
                         .segment_id
@@ -645,4 +776,21 @@ pub fn select_voice_ref_clip(
         return Some(matched);
     }
     highest_energy(profile.clips.iter())
+}
+
+fn step_label(step: DagStep) -> &'static str {
+    match step {
+        DagStep::Created => "job initialization",
+        DagStep::Attested => "rights attestation verification",
+        DagStep::Demuxed => "audio demuxing (ffmpeg)",
+        DagStep::Separated => "vocal & background stem separation",
+        DagStep::VoiceBanked => "target-language speaker diarization & voice banking",
+        DagStep::Transcribed => "speech window transcription",
+        DagStep::StyleGuideExtracted => "series style guide extraction",
+        DagStep::Translated => "duration-budgeted cartoon translation",
+        DagStep::Synthesized => "zero-shot character voice synthesis",
+        DagStep::MixedAndMuxed => "timeline alignment, background ducking, loudnorm & MP4 muxing",
+        DagStep::Completed => "job finalization",
+        DagStep::Failed => "failed",
+    }
 }

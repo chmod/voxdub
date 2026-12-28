@@ -140,7 +140,17 @@ def test_benchmark_handles_two_engines_and_records_missing_optional_engine_clean
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import importlib.util as importlib_util
+
     monkeypatch.delenv("VOXDUB_CHATTERBOX_CMD", raising=False)
+    real_find_spec = importlib_util.find_spec
+    monkeypatch.setattr(
+        importlib_util,
+        "find_spec",
+        lambda name, *a, **kw: None
+        if name.split(".")[0] in {"chatterbox", "chatterbox_mlx"}
+        else real_find_spec(name, *a, **kw),
+    )
 
     # Configure zonos via a fast deterministic worker script so we verify 2 active engines + 1 missing engine
     worker_script = tmp_path / "bench_zonos_worker.py"

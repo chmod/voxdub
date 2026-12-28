@@ -37,6 +37,7 @@ class ChatterboxMultilingualAdapter:
         self._backend: str | None = None
         self._model: Any = None
         self._worker_cmd: str | None = None
+        self._active_ref_wav: str | None = None
 
     def load(self) -> None:
         worker_cmd = os.environ.get("VOXDUB_CHATTERBOX_CMD", "").strip()
@@ -46,10 +47,14 @@ class ChatterboxMultilingualAdapter:
             self.is_loaded = True
             return
 
-        has_mlx = importlib.util.find_spec("chatterbox_mlx") is not None
-        has_torch = importlib.util.find_spec("chatterbox") is not None
+        has_chatterbox_pkg = importlib.util.find_spec("chatterbox") is not None
+        has_legacy_mlx_pkg = importlib.util.find_spec("chatterbox_mlx") is not None
+        has_mlx_submodule = (
+            has_chatterbox_pkg
+            and importlib.util.find_spec("chatterbox.mtl_tts_mlx") is not None
+        )
 
-        if not has_mlx and not has_torch:
+        if not has_chatterbox_pkg and not has_legacy_mlx_pkg:
             raise SidecarError(
                 code="TTS_DEPENDENCY_MISSING",
                 step="synthesize",
@@ -64,7 +69,30 @@ class ChatterboxMultilingualAdapter:
                 retriable=False,
             )
 
-        if has_mlx:
+        # 1. Preferred Apple Silicon fast path: `chatterbox-mlx` (`chatterbox.mtl_tts_mlx`)
+        if has_mlx_submodule:
+            try:
+                from chatterbox.mtl_tts_mlx import (  # type: ignore[import-not-found]
+                    ChatterboxMultilingualTTSMLX,
+                )
+
+                device = "mps" if detect_compute_device() in {"mlx", "mps"} else "cpu"
+                self._model = ChatterboxMultilingualTTSMLX.from_pretrained(device=device)
+                self._backend = "mlx"
+                self._active_ref_wav = None
+                self.is_loaded = True
+                return
+            except Exception as exc:
+                raise SidecarError(
+                    code="TTS_ENGINE_ERROR",
+                    step="synthesize",
+                    message=f"Failed to load ChatterboxMultilingualTTSMLX weights: {exc}",
+                    status_code=503,
+                    retriable=False,
+                ) from exc
+
+        # 2. Legacy standalone `chatterbox_mlx` module fallback
+        if has_legacy_mlx_pkg:
             try:
                 import chatterbox_mlx  # type: ignore[import-not-found]
 
@@ -84,10 +112,11 @@ class ChatterboxMultilingualAdapter:
                 else:
                     self._model = model_cls(repo_id)
                 self._backend = "mlx"
+                self._active_ref_wav = None
                 self.is_loaded = True
                 return
             except Exception as exc:
-                if not has_torch:
+                if not has_chatterbox_pkg:
                     raise SidecarError(
                         code="TTS_ENGINE_ERROR",
                         step="synthesize",
@@ -96,12 +125,14 @@ class ChatterboxMultilingualAdapter:
                         retriable=False,
                     ) from exc
 
+        # 3. PyTorch MPS / CPU fallback (`chatterbox.mtl_tts`)
         try:
             from chatterbox.mtl_tts import ChatterboxMultilingualTTS  # type: ignore[import-not-found]
 
-            device = "mps" if detect_compute_device() == "mps" else "cpu"
+            device = "mps" if detect_compute_device() in {"mlx", "mps"} else "cpu"
             self._model = ChatterboxMultilingualTTS.from_pretrained(device=device)
             self._backend = "torch"
+            self._active_ref_wav = None
             self.is_loaded = True
         except Exception as exc:
             raise SidecarError(
@@ -116,6 +147,7 @@ class ChatterboxMultilingualAdapter:
         self._model = None
         self._backend = None
         self._worker_cmd = None
+        self._active_ref_wav = None
         self.is_loaded = False
         clear_unified_memory_caches()
 
@@ -149,13 +181,27 @@ class ChatterboxMultilingualAdapter:
 
         t0 = time.perf_counter()
         try:
-            wav_obj = self._model.generate(
-                text,
-                language_id=target_lang.lower(),
-                audio_prompt_path=str(ref_wav_path),
-                exaggeration=params["exaggeration"],
-                cfg_weight=params["cfg_weight"],
-            )
+            ref_str = str(ref_wav_path)
+            gen_kwargs: dict[str, Any] = {
+                "language_id": target_lang.lower(),
+                "exaggeration": params["exaggeration"],
+                "cfg_weight": params["cfg_weight"],
+            }
+            if hasattr(self._model, "prepare_conditionals"):
+                if self._active_ref_wav != ref_str:
+                    self._model.prepare_conditionals(
+                        ref_str,
+                        exaggeration=params["exaggeration"],
+                    )
+                    self._active_ref_wav = ref_str
+                gen_kwargs["audio_prompt_path"] = None
+            else:
+                gen_kwargs["audio_prompt_path"] = ref_str
+
+            if self._backend == "mlx":
+                gen_kwargs["show_progress"] = False
+
+            wav_obj = self._model.generate(text, **gen_kwargs)
             if hasattr(wav_obj, "detach"):
                 samples = wav_obj.detach().cpu().numpy()
             else:

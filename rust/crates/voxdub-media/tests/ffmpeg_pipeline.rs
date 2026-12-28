@@ -218,3 +218,64 @@ async fn full_ffmpeg_demux_mix_duck_loudnorm_and_eu_ai_act_provenance_mux() {
         Some("el")
     );
 }
+
+fn write_fast_pcm16_wav(path: &Path, sample_rate: u32, duration_ms: u64, freq_hz: f64) {
+    let num_samples = ((sample_rate as u64) * duration_ms / 1000) as usize;
+    let data_bytes = (num_samples * 2) as u32;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16_u32.to_le_bytes());
+    buf.extend_from_slice(&1_u16.to_le_bytes());
+    buf.extend_from_slice(&1_u16.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    buf.extend_from_slice(&2_u16.to_le_bytes());
+    buf.extend_from_slice(&16_u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..num_samples {
+        let t = (i as f64) / (sample_rate as f64);
+        let sample = ((2.0 * std::f64::consts::PI * freq_hz * t).sin() * 9000.0) as i16;
+        buf.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, &buf).unwrap();
+}
+
+#[tokio::test]
+async fn assemble_and_mix_dub_handles_320_segments_without_hitting_fd_limits() {
+    let tmp = TempDir::new().unwrap();
+    let bg_wav = tmp.path().join("bg_18s.wav");
+    write_fast_pcm16_wav(&bg_wav, 48000, 18000, 220.0);
+
+    // Create 320 synthesized segments (exceeds macOS default ulimit -n 256!)
+    let mut segments = Vec::with_capacity(320);
+    for i in 0..320_u64 {
+        let clip_path = tmp.path().join(format!("seg_{i:04}.wav"));
+        let actual_ms = if i % 3 == 0 { 46 } else { 36 }; // every 3rd overruns 40ms budget -> bounded atempo
+        write_fast_pcm16_wav(&clip_path, 24000, actual_ms, 520.0 + ((i % 7) as f64) * 30.0);
+        segments.push(TranscriptSegment {
+            segment_id: format!("seg_{i:04}"),
+            start_ms: i * 50,
+            end_ms: i * 50 + 40,
+            duration_budget_ms: 40,
+            source_speaker_cluster: "SRC_SPK_01".to_string(),
+            emotion: EmotionTag::Neutral,
+            source_text: "Line".to_string(),
+            translated_text: Some("Γραμμή".to_string()),
+            synthesized_wav_path: Some(clip_path.to_string_lossy().into_owned()),
+        });
+    }
+
+    let out_wav = tmp.path().join("dubbed_320_mix.wav");
+    let engine = FfmpegMediaEngine::default();
+    engine
+        .assemble_and_mix_dub(&bg_wav, &segments, &out_wav, 18000)
+        .await
+        .expect("320-segment feature-length mix must succeed without hitting open-FD limit");
+    assert!(out_wav.exists());
+    let probe = engine.probe_media(&out_wav).await.unwrap();
+    assert!(probe.has_audio);
+    assert!((17500..=18500).contains(&probe.duration_ms));
+}

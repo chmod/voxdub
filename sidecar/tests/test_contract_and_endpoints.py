@@ -278,6 +278,51 @@ def test_separate_vocals_and_background_isolates_vocal_band_atomically(tmp_path:
     assert vocals_2.exists()
 
 
+def test_separate_and_vad_stream_large_prime_length_audio_quickly(tmp_path: Path) -> None:
+    import time
+
+    sr = 48000
+    # Prime sample count (2,000,003 samples ~ 41.67s) defeats monolithic non-chunked FFTs
+    prime_n = 2_000_003
+    t = np.arange(prime_n, dtype=np.float32) / float(sr)
+    signal = (
+        0.25 * np.sin(2.0 * np.pi * 90.0 * t)
+        + 0.35 * np.sin(2.0 * np.pi * 900.0 * t)
+        + 0.20 * np.sin(2.0 * np.pi * 6500.0 * t)
+    ).astype(np.float32)
+    in_wav = tmp_path / "long_prime.wav"
+    sf.write(in_wav, signal, sr, subtype="PCM_16")
+
+    t0 = time.perf_counter()
+    vocals_path, bg_path = separate_vocals_and_background(
+        in_wav, tmp_path / "stems", fft_block_size=65536
+    )
+    sep_elapsed = time.perf_counter() - t0
+    assert sep_elapsed < 1.5, f"chunked overlap-add FFT took too long: {sep_elapsed:.2f}s"
+
+    v_info = sf.info(str(vocals_path))
+    b_info = sf.info(str(bg_path))
+    assert v_info.frames == prime_n
+    assert b_info.frames == prime_n
+
+    # Verify spectral vocal isolation on a middle slice
+    mid_slice, _ = sf.read(vocals_path, start=65536, stop=131072)
+    freqs = np.fft.rfftfreq(len(mid_slice), d=1.0 / sr)
+    spec = np.abs(np.fft.rfft(mid_slice))
+    e_900 = float(np.max(spec[(freqs > 850) & (freqs < 950)]))
+    e_90 = float(np.max(spec[(freqs > 60) & (freqs < 120)]))
+    e_6500 = float(np.max(spec[(freqs > 6300) & (freqs < 6700)]))
+    assert e_900 > 10.0 * e_90
+    assert e_900 > 10.0 * e_6500
+
+    # Verify vectorized VAD also processes 2M samples rapidly
+    t1 = time.perf_counter()
+    segs = transcribe_speech_windows(lang="en", vocals_wav_path=vocals_path)
+    vad_elapsed = time.perf_counter() - t1
+    assert vad_elapsed < 0.8, f"vectorized VAD took too long: {vad_elapsed:.2f}s"
+    assert len(segs) >= 5
+
+
 def test_diarize_and_bank_handles_short_3s_fixture_and_validates_schema(tmp_path: Path) -> None:
     # Continuous 2.5-second sine wave (mirrors `ffmpeg -f lavfi -i sine=frequency=440:duration=2.5`)
     sr = 24000
@@ -711,9 +756,23 @@ def test_optional_tts_adapters_report_dependency_diagnostics_and_support_worker_
     assert CHATTERBOX_EMOTION_PARAMS[EmotionTag.WHISPER]["exaggeration"] == pytest.approx(0.25)
 
     # Without optional weights or external worker env vars, adapters raise structured 503 TTS_DEPENDENCY_MISSING
+    import importlib.util as importlib_util
+    import sys
+    import types
+
     monkeypatch.delenv("VOXDUB_CHATTERBOX_CMD", raising=False)
     monkeypatch.delenv("VOXDUB_ZONOS_CMD", raising=False)
     monkeypatch.delenv("VOXDUB_MOSS_TTS_CMD", raising=False)
+
+    real_find_spec = importlib_util.find_spec
+    hidden_pkgs = {"chatterbox", "chatterbox_mlx", "zonos", "zonos3_mlx", "moss_tts"}
+    monkeypatch.setattr(
+        importlib_util,
+        "find_spec",
+        lambda name, *args, **kwargs: None
+        if name.split(".")[0] in hidden_pkgs
+        else real_find_spec(name, *args, **kwargs),
+    )
 
     for adapter in (ChatterboxMultilingualAdapter(), ZonosAdapter(), MossTTSAdapter()):
         with pytest.raises(SidecarError) as exc_info:
@@ -721,6 +780,8 @@ def test_optional_tts_adapters_report_dependency_diagnostics_and_support_worker_
         assert exc_info.value.code == "TTS_DEPENDENCY_MISSING"
         assert exc_info.value.status_code == 503
         assert "uv" in exc_info.value.message
+
+    monkeypatch.setattr(importlib_util, "find_spec", real_find_spec)
 
     # Verify external isolated worker execution path on ZonosAdapter with a real Python worker script
     worker_script = tmp_path / "fake_zonos_worker.py"
@@ -733,7 +794,6 @@ def test_optional_tts_adapters_report_dependency_diagnostics_and_support_worker_
         "sf.write(req['output_wav_path'], (0.25 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), 24000)\n",
         encoding="utf-8",
     )
-    import sys
 
     monkeypatch.setenv("VOXDUB_ZONOS_CMD", f"{sys.executable} {worker_script}")
     ref_wav = tmp_path / "ref.wav"
@@ -755,6 +815,57 @@ def test_optional_tts_adapters_report_dependency_diagnostics_and_support_worker_
     assert metrics.sample_rate_hz == 24000
     zonos.unload()
     assert zonos.is_loaded is False
+
+    # Verify ChatterboxMultilingualAdapter prefers chatterbox.mtl_tts_mlx.ChatterboxMultilingualTTSMLX
+    # and reuses cached reference conditioning across segments sharing the same ref_wav_path.
+    cond_calls: list[str] = []
+    gen_calls: list[dict] = []
+
+    class FakeMLXModel:
+        sr = 24000
+        conds = None
+
+        @classmethod
+        def from_pretrained(cls, **kwargs):
+            inst = cls()
+            inst.init_kwargs = kwargs
+            return inst
+
+        def prepare_conditionals(self, wav_fpath: str, exaggeration: float = 0.5) -> None:
+            cond_calls.append(wav_fpath)
+            self.conds = {"wav": wav_fpath, "exaggeration": exaggeration}
+
+        def generate(self, text: str, **kwargs):
+            gen_calls.append({"text": text, **kwargs})
+            return np.full((1, 4800), 0.1, dtype=np.float32)
+
+    fake_pkg = types.ModuleType("chatterbox")
+    fake_pkg.__path__ = []  # mark as package
+    fake_mlx_mod = types.ModuleType("chatterbox.mtl_tts_mlx")
+    fake_mlx_mod.ChatterboxMultilingualTTSMLX = FakeMLXModel
+
+    monkeypatch.setitem(sys.modules, "chatterbox", fake_pkg)
+    monkeypatch.setitem(sys.modules, "chatterbox.mtl_tts_mlx", fake_mlx_mod)
+    monkeypatch.setattr(
+        importlib_util,
+        "find_spec",
+        lambda name, *args, **kwargs: types.SimpleNamespace(name=name)
+        if name in {"chatterbox", "chatterbox.mtl_tts_mlx"}
+        else None,
+    )
+
+    cb = ChatterboxMultilingualAdapter()
+    cb.load()
+    assert cb.is_loaded is True
+    assert cb._backend == "mlx"
+
+    cb.synthesize("Γεια σου!", "el", ref_wav, EmotionTag.NEUTRAL, tmp_path / "cb1.wav")
+    cb.synthesize("Πάμε τώρα!", "el", ref_wav, EmotionTag.EXCITED, tmp_path / "cb2.wav")
+    assert len(cond_calls) == 1
+    assert gen_calls[0]["audio_prompt_path"] is None
+    assert gen_calls[1]["audio_prompt_path"] is None
+    assert gen_calls[0]["show_progress"] is False
+    cb.unload()
 
 
 def _assert_structured_error(resp_json: dict) -> None:
@@ -976,6 +1087,16 @@ def test_fastapi_structured_error_responses_cover_all_error_classes(
     assert r_bad_engine.json()["code"] == "INVALID_TTS_ENGINE"
 
     # Missing optional TTS runtime -> 503 structured TTS_DEPENDENCY_MISSING
+    import importlib.util as importlib_util
+
+    real_find_spec = importlib_util.find_spec
+    monkeypatch.setattr(
+        importlib_util,
+        "find_spec",
+        lambda name, *a, **kw: None
+        if name.split(".")[0] in {"chatterbox", "chatterbox_mlx"}
+        else real_find_spec(name, *a, **kw),
+    )
     r_uninstalled = client.post(
         "/synthesize",
         json={
@@ -988,6 +1109,7 @@ def test_fastapi_structured_error_responses_cover_all_error_classes(
             "output_wav_path": str(tmp_path / "out_cb.wav"),
         },
     )
+    monkeypatch.setattr(importlib_util, "find_spec", real_find_spec)
     assert r_uninstalled.status_code == 503
     _assert_structured_error(r_uninstalled.json())
     assert r_uninstalled.json()["code"] == "TTS_DEPENDENCY_MISSING"

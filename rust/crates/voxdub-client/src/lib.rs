@@ -203,6 +203,7 @@ impl SidecarProcessManager {
         let base_url = format!("http://127.0.0.1:{port}");
         let args = vec![
             "run".to_string(),
+            "--inexact".to_string(),
             "--directory".to_string(),
             sidecar_dir.to_string_lossy().into_owned(),
             "uvicorn".to_string(),
@@ -211,6 +212,8 @@ impl SidecarProcessManager {
             "127.0.0.1".to_string(),
             "--port".to_string(),
             port.to_string(),
+            "--log-level".to_string(),
+            "warning".to_string(),
         ];
         Self::spawn_command("uv", &args, &base_url, startup_timeout).await
     }
@@ -226,7 +229,7 @@ impl SidecarProcessManager {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| VoxdubError::Sidecar {

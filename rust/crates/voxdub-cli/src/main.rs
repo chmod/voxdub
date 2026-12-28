@@ -9,7 +9,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use voxdub_client::SidecarProcessManager;
 use voxdub_core::{
     AttestationMethod, DubJobRequest, DubOrchestrator, JobStore, LlmBackend, LlmJobConfig,
-    RightsAttestation,
+    ProgressEvent, ProgressPhase, RightsAttestation, SidecarApi,
 };
 use voxdub_media::FfmpegMediaEngine;
 
@@ -267,11 +267,16 @@ async fn execute_dub_run(args: DubRunArgs) -> anyhow::Result<()> {
         .with_context(|| format!("failed to open SQLite job ledger in {}", data_dir.display()))?;
 
     let mut sidecar_mgr = if let Some(url) = &args.sidecar_url {
+        eprintln!("[voxdub] Attaching to running sidecar at {url}...");
         SidecarProcessManager::attach(url, Duration::from_secs(10))
             .await
             .with_context(|| format!("failed to attach to sidecar at {url}"))?
     } else {
         let sidecar_dir = detect_sidecar_dir(args.sidecar_dir.as_deref())?;
+        eprintln!(
+            "[voxdub] Starting local Python ML sidecar ({})...",
+            sidecar_dir.display()
+        );
         SidecarProcessManager::spawn(&sidecar_dir, Duration::from_secs(45))
             .await
             .with_context(|| {
@@ -282,8 +287,32 @@ async fn execute_dub_run(args: DubRunArgs) -> anyhow::Result<()> {
             })?
     };
 
+    if let Ok(health) = sidecar_mgr.client().health().await {
+        eprintln!(
+            "[voxdub] Sidecar healthy at {} (device: {}, tts: {})",
+            sidecar_mgr.base_url(),
+            health.device,
+            args.tts_engine.as_str()
+        );
+    }
+
+    eprintln!(
+        "[voxdub] Computing content-addressed job ID (hashing 1 source + {} reference video(s))...",
+        reference_video_paths.len()
+    );
+
     let media = FfmpegMediaEngine::default();
-    let orchestrator = DubOrchestrator::new(store.clone(), &media, sidecar_mgr.client());
+    let orchestrator = DubOrchestrator::new(store.clone(), &media, sidecar_mgr.client())
+        .with_progress(|ev: ProgressEvent| {
+            let prefix = format!("[voxdub {:>2}/{}]", ev.step_index, ev.total_steps);
+            match ev.phase {
+                ProgressPhase::CachedSkip => eprintln!("{prefix} SKIP  {}", ev.message),
+                ProgressPhase::Started => eprintln!("{prefix} START {}", ev.message),
+                ProgressPhase::Detail => eprintln!("{prefix}   ->  {}", ev.message),
+                ProgressPhase::Completed => eprintln!("{prefix} DONE  {}", ev.message),
+            }
+            let _ = io::stderr().flush();
+        });
 
     let req = DubJobRequest {
         source_video_path,
@@ -301,7 +330,14 @@ async fn execute_dub_run(args: DubRunArgs) -> anyhow::Result<()> {
         output_video_path,
     };
 
-    let run_result = orchestrator.run(req).await;
+    let run_result = tokio::select! {
+        res = orchestrator.run(req) => res,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\n[voxdub] Interrupted (Ctrl+C) — shutting down Python sidecar cleanly...");
+            Err(voxdub_core::VoxdubError::InvalidInput("interrupted by Ctrl+C".to_string()))
+        }
+    };
+    drop(orchestrator);
     let _ = sidecar_mgr.shutdown().await;
     store.close().await;
 
