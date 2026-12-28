@@ -183,6 +183,12 @@ ffprobe -v quiet -print_format json -show_format ~/Downloads/dubbed_gr.mp4
 
 ---
 
+## Security Notes
+
+- The isolated `audio_ml` worker sets `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` for compatibility with `pyannote.audio` / `whisperx` checkpoints under PyTorch 2.6+. Because this disables PyTorch's `weights_only=True` pickle restriction, only run `voxdub` with trusted official model checkpoints (or models from sources you trust).
+
+---
+
 ## Running Tests
 
 ```bash
