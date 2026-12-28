@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
 import urllib.parse
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -113,10 +115,29 @@ _STYLE_GUIDE_RESPONSE_FORMAT: dict[str, Any] = {
 }
 
 
-def _build_translate_response_format(expected_ids: list[str]) -> dict[str, Any]:
+def _build_translate_response_format(
+    expected_ids: list[str],
+    *,
+    exact_single: bool = False,
+) -> dict[str, Any]:
     seg_id_schema: dict[str, Any] = {"type": "string"}
     if expected_ids:
         seg_id_schema["enum"] = list(expected_ids)
+    arr_schema: dict[str, Any] = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["segment_id", "translated_text"],
+            "properties": {
+                "segment_id": seg_id_schema,
+                "translated_text": {"type": "string"},
+            },
+        },
+    }
+    if exact_single and len(expected_ids) == 1:
+        arr_schema["minItems"] = 1
+        arr_schema["maxItems"] = 1
     return {
         "type": "json_schema",
         "json_schema": {
@@ -127,18 +148,7 @@ def _build_translate_response_format(expected_ids: list[str]) -> dict[str, Any]:
                 "additionalProperties": False,
                 "required": ["translations"],
                 "properties": {
-                    "translations": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "required": ["segment_id", "translated_text"],
-                            "properties": {
-                                "segment_id": seg_id_schema,
-                                "translated_text": {"type": "string"},
-                            },
-                        },
-                    }
+                    "translations": arr_schema,
                 },
             },
         },
@@ -304,10 +314,53 @@ class OpenAICompatibleLLMAdapter:
         *,
         client: httpx.Client | None = None,
         timeout_s: float = 600.0,
+        cache_dir: Path | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._client = client
         self._timeout_s = timeout_s
+        self._cache_dir = cache_dir
+
+    def _resolve_batch_cache_file(self, job_id: str) -> Path | None:
+        if self._cache_dir is not None:
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
+            safe_job = re.sub(r"[^A-Za-z0-9_.-]", "_", job_id or "default")
+            return self._cache_dir / f"partial_translations_{safe_job}.json"
+        if self._client is not None or not job_id:
+            return None
+        # Only checkpoint inside an ALREADY-EXISTING `.voxdub-data/jobs/<job_id>` directory
+        # so `voxdub purge` always cleans 100% of persisted batch checkpoints.
+        search_roots = [Path.cwd(), *Path(__file__).resolve().parents[:4]]
+        for root in search_roots:
+            cand_dir = root / ".voxdub-data" / "jobs" / job_id
+            if cand_dir.is_dir():
+                return cand_dir / "partial_translations_cache.json"
+        return None
+
+    @staticmethod
+    def _item_cache_key(
+        *,
+        model: str,
+        source_lang: str,
+        target_lang: str,
+        style_guide_sha: str,
+        item: dict[str, Any],
+    ) -> str:
+        raw = json.dumps(
+            [
+                model,
+                source_lang,
+                target_lang,
+                style_guide_sha,
+                item.get("segment_id"),
+                item.get("target_speaker_id"),
+                item.get("max_words"),
+                item.get("target_syllable_ceiling"),
+                item.get("source_text"),
+            ],
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def _chat_completion(
         self,
@@ -316,6 +369,7 @@ class OpenAICompatibleLLMAdapter:
         messages: list[dict[str, str]],
         step: str,
         response_format: dict[str, Any] | None = None,
+        temperature: float = 0.2,
     ) -> str:
         url = f"{self._base_url}/chat/completions"
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -332,7 +386,7 @@ class OpenAICompatibleLLMAdapter:
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "temperature": 0.2,
+            "temperature": temperature,
         }
         if response_format is not None:
             payload["response_format"] = response_format
@@ -457,6 +511,54 @@ class OpenAICompatibleLLMAdapter:
         assert last_err is not None
         raise last_err
 
+    def _recover_single_missing_item(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        style_guide_json: dict[str, Any],
+        item: dict[str, Any],
+    ) -> str | None:
+        sid = str(item["segment_id"])
+        for attempt in range(2):
+            payload_obj: dict[str, Any] = {
+                "style_guide": style_guide_json,
+                "preceding_context": [],
+                "segments": [item],
+            }
+            if attempt > 0:
+                payload_obj["retry_hint"] = (
+                    f"Return a single non-empty translated_text for segment_id='{sid}'."
+                )
+            raw = self._chat_completion(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(payload_obj, ensure_ascii=False)},
+                ],
+                step="translate",
+                response_format=_build_translate_response_format([sid], exact_single=True),
+                temperature=0.3 + 0.2 * attempt,
+            )
+            try:
+                parsed = _extract_json_payload(raw, step="translate")
+                items = parsed.get("translations") if isinstance(parsed, dict) else parsed
+                if isinstance(items, list):
+                    for entry in items:
+                        if isinstance(entry, dict):
+                            txt = entry.get("translated_text")
+                            entry_id = entry.get("segment_id")
+                            if (
+                                isinstance(txt, str)
+                                and txt.strip()
+                                and (entry_id == sid or len(items) == 1)
+                            ):
+                                return txt.strip()
+            except SidecarError as exc:
+                if exc.code not in {"LLM_INVALID_JSON", "LLM_SCHEMA_MISMATCH"}:
+                    raise
+        return None
+
     def _translate_single_batch(
         self,
         *,
@@ -467,6 +569,8 @@ class OpenAICompatibleLLMAdapter:
         batch_items: list[dict[str, Any]],
     ) -> dict[str, str]:
         expected_ids = [item["segment_id"] for item in batch_items]
+        expected_set = set(expected_ids)
+        accumulated: dict[str, str] = {}
         retry_hint: str | None = None
         last_error: SidecarError | None = None
 
@@ -487,6 +591,7 @@ class OpenAICompatibleLLMAdapter:
                 ],
                 step="translate",
                 response_format=_build_translate_response_format(expected_ids),
+                temperature=min(0.5, 0.2 + 0.15 * attempt),
             )
             try:
                 parsed = _extract_json_payload(raw, step="translate")
@@ -500,14 +605,14 @@ class OpenAICompatibleLLMAdapter:
                         retriable=True,
                     )
 
-                batch_translations: dict[str, str] = {}
                 for item in items:
                     if isinstance(item, dict) and isinstance(item.get("segment_id"), str):
+                        sid = item["segment_id"]
                         txt = item.get("translated_text")
-                        if isinstance(txt, str) and txt.strip():
-                            batch_translations[item["segment_id"]] = txt.strip()
+                        if sid in expected_set and isinstance(txt, str) and txt.strip():
+                            accumulated[sid] = txt.strip()
 
-                missing_ids = [sid for sid in expected_ids if sid not in batch_translations]
+                missing_ids = [sid for sid in expected_ids if sid not in accumulated]
                 if missing_ids:
                     raise SidecarError(
                         code="LLM_MISSING_SEGMENT_TRANSLATION",
@@ -516,7 +621,7 @@ class OpenAICompatibleLLMAdapter:
                         status_code=502,
                         retriable=True,
                     )
-                return batch_translations
+                return accumulated
             except SidecarError as exc:
                 if exc.code not in {
                     "LLM_INVALID_JSON",
@@ -532,7 +637,35 @@ class OpenAICompatibleLLMAdapter:
                         f"for every requested segment_id: {', '.join(expected_ids)}."
                     )
                     continue
-                raise
+
+        # Targeted 1-segment recovery for any segment_ids still omitted after full-batch retries
+        if last_error is not None and last_error.code == "LLM_MISSING_SEGMENT_TRANSLATION":
+            still_missing_items = [
+                item for item in batch_items if item["segment_id"] not in accumulated
+            ]
+            for missing_item in still_missing_items:
+                sid = missing_item["segment_id"]
+                print(
+                    f"[llm] Recovering omitted segment {sid} via targeted 1-line translation...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                recovered = self._recover_single_missing_item(
+                    model=model,
+                    system_prompt=system_prompt,
+                    style_guide_json=style_guide_json,
+                    item=missing_item,
+                )
+                if recovered is None:
+                    raise SidecarError(
+                        code="LLM_MISSING_SEGMENT_TRANSLATION",
+                        step="translate",
+                        message=f"LLM omitted translation for segment_id={sid}",
+                        status_code=502,
+                        retriable=True,
+                    )
+                accumulated[sid] = recovered
+            return accumulated
 
         assert last_error is not None
         raise last_error
@@ -595,6 +728,20 @@ class OpenAICompatibleLLMAdapter:
             'Return ONLY JSON in the form: {"translations": [{"segment_id": "...", "translated_text": "..."}]}.'
         )
         style_guide_json = style_guide.model_dump(mode="json")
+        style_guide_sha = hashlib.sha256(
+            json.dumps(style_guide_json, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        cache_file = self._resolve_batch_cache_file(mapping.job_id)
+        persisted_cache: dict[str, str] = {}
+        if cache_file is not None and cache_file.is_file():
+            try:
+                loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    persisted_cache = {
+                        str(k): str(v) for k, v in loaded.items() if isinstance(v, str) and v.strip()
+                    }
+            except Exception:
+                persisted_cache = {}
 
         translated_by_id: dict[str, str] = {}
         recent_context: list[dict[str, Any]] = []
@@ -602,25 +749,56 @@ class OpenAICompatibleLLMAdapter:
         total_batches = (len(request_items) + _TRANSLATE_BATCH_SIZE - 1) // _TRANSLATE_BATCH_SIZE
         for b_idx, start in enumerate(range(0, len(request_items), _TRANSLATE_BATCH_SIZE), start=1):
             batch_items = request_items[start : start + _TRANSLATE_BATCH_SIZE]
-            print(
-                f"[llm] Translating dialogue batch {b_idx}/{total_batches} ({len(batch_items)} line(s) via {model})...",
-                file=sys.stderr,
-                flush=True,
-            )
-            preceding_context = list(recent_context[-_TRANSLATE_CONTEXT_LOOKBACK:])
-            batch_map = self._translate_single_batch(
-                model=model,
-                system_prompt=system_prompt,
-                style_guide_json=style_guide_json,
-                preceding_context=preceding_context,
-                batch_items=batch_items,
-            )
-            batch_map = self._maybe_shorten_overlong_items(
-                model=model,
-                target_lang=target_lang,
-                batch_items=batch_items,
-                batch_map=batch_map,
-            )
+            item_keys = {
+                item["segment_id"]: self._item_cache_key(
+                    model=model,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    style_guide_sha=style_guide_sha,
+                    item=item,
+                )
+                for item in batch_items
+            }
+            if cache_file is not None and all(k in persisted_cache for k in item_keys.values()):
+                batch_map = {sid: persisted_cache[k] for sid, k in item_keys.items()}
+                print(
+                    f"[llm] Reusing cached dialogue batch {b_idx}/{total_batches} ({len(batch_items)} line(s))...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[llm] Translating dialogue batch {b_idx}/{total_batches} ({len(batch_items)} line(s) via {model})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                preceding_context = list(recent_context[-_TRANSLATE_CONTEXT_LOOKBACK:])
+                batch_map = self._translate_single_batch(
+                    model=model,
+                    system_prompt=system_prompt,
+                    style_guide_json=style_guide_json,
+                    preceding_context=preceding_context,
+                    batch_items=batch_items,
+                )
+                batch_map = self._maybe_shorten_overlong_items(
+                    model=model,
+                    target_lang=target_lang,
+                    batch_items=batch_items,
+                    batch_map=batch_map,
+                )
+                if cache_file is not None:
+                    for sid, k in item_keys.items():
+                        persisted_cache[k] = batch_map[sid]
+                    try:
+                        tmp_cache = cache_file.with_suffix(".tmp")
+                        tmp_cache.write_text(
+                            json.dumps(persisted_cache, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                        tmp_cache.replace(cache_file)
+                    except Exception:
+                        pass
+
             translated_by_id.update(batch_map)
             for item in batch_items:
                 sid = item["segment_id"]

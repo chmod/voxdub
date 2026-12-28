@@ -1563,6 +1563,114 @@ def test_chatterbox_caches_conditionals_across_alternating_speakers_and_ollama_e
     assert evict_local_ollama_model("http://127.0.0.1:9999/v1", "krikri") is False
 
 
+def test_translate_recovers_stubbornly_omitted_segment_individually_and_caches_completed_batches(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from voxdub_sidecar.llm.openai_compat import OpenAICompatibleLLMAdapter
+    from voxdub_sidecar.models import (
+        EmotionTag,
+        MappingTable,
+        SeriesStyleGuide,
+        TranscriptSegment,
+    )
+
+    seen_segment_batches: list[list[str]] = []
+
+    def stubborn_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_payload = json.loads(body["messages"][-1]["content"])
+        if "overlong_segments" in user_payload:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({"translations": []})}}]},
+            )
+        req_segs = user_payload["segments"]
+        req_ids = [s["segment_id"] for s in req_segs]
+        seen_segment_batches.append(req_ids)
+
+        # Reproduce exact seg_0341 failure: whenever asked for a multi-item batch (>1 segment),
+        # the 8B LLM stubbornly skips seg_0341 on EVERY full-batch retry, only translating it when asked individually!
+        if len(req_segs) > 1 and "seg_0341" in req_ids:
+            partial = [
+                {"segment_id": sid, "translated_text": f"ΕΛ_{sid}"}
+                for sid in req_ids
+                if sid != "seg_0341"
+            ]
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({"translations": partial}, ensure_ascii=False)}}]},
+            )
+
+        full = [{"segment_id": sid, "translated_text": f"ΕΛ_{sid}"} for sid in req_ids]
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps({"translations": full}, ensure_ascii=False)}}]},
+        )
+
+    cache_dir = tmp_path / "llm_batch_cache"
+    adapter = OpenAICompatibleLLMAdapter(
+        "http://127.0.0.1:11434/v1",
+        client=httpx.Client(transport=httpx.MockTransport(stubborn_handler)),
+        cache_dir=cache_dir,
+    )
+    guide = SeriesStyleGuide(
+        series_id="s1",
+        source_lang="en",
+        target_lang="el",
+        characters=[],
+        glossary=[],
+        general_tone_notes="",
+    )
+    segments = [
+        TranscriptSegment(
+            segment_id=f"seg_{idx:04d}",
+            start_ms=idx * 1000,
+            end_ms=idx * 1000 + 800,
+            duration_budget_ms=800,
+            source_speaker_cluster="SRC_SPK_01",
+            emotion=EmotionTag.NEUTRAL,
+            source_text=f"Line {idx}",
+        )
+        for idx in range(341, 345)
+    ]
+
+    out = adapter.translate_segments(
+        source_lang="en",
+        target_lang="el",
+        segments=segments,
+        style_guide=guide,
+        mapping=MappingTable(job_id="j1", entries=[]),
+        model="ilsp/llama-krikri-8b-instruct",
+    )
+    assert [s.translated_text for s in out] == [
+        "ΕΛ_seg_0341",
+        "ΕΛ_seg_0342",
+        "ΕΛ_seg_0343",
+        "ΕΛ_seg_0344",
+    ]
+    assert ["seg_0341"] in seen_segment_batches, "must issue targeted 1-segment recovery call for seg_0341"
+
+    # Second call with same cache_dir must hit persisted translation cache with ZERO extra HTTP requests!
+    calls_before = len(seen_segment_batches)
+    out_cached = adapter.translate_segments(
+        source_lang="en",
+        target_lang="el",
+        segments=segments,
+        style_guide=guide,
+        mapping=MappingTable(job_id="j1", entries=[]),
+        model="ilsp/llama-krikri-8b-instruct",
+    )
+    assert len(seen_segment_batches) == calls_before
+    assert [s.translated_text for s in out_cached] == [
+        "ΕΛ_seg_0341",
+        "ΕΛ_seg_0342",
+        "ΕΛ_seg_0343",
+        "ΕΛ_seg_0344",
+    ]
+
+
+
 
 
 
