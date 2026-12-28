@@ -28,6 +28,181 @@ _TRANSLATE_BATCH_SIZE = 20
 _TRANSLATE_CONTEXT_LOOKBACK = 3
 _MAX_BATCH_RETRIES = 2
 
+_STYLE_GUIDE_RESPONSE_FORMAT: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "SeriesStyleGuide",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["characters", "glossary", "general_tone_notes"],
+            "properties": {
+                "characters": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": [
+                            "speaker_id",
+                            "canonical_name",
+                            "grammatical_gender",
+                            "register_notes",
+                            "catchphrases",
+                        ],
+                        "properties": {
+                            "speaker_id": {"type": "string"},
+                            "canonical_name": {"type": "string"},
+                            "grammatical_gender": {"type": "string"},
+                            "register_notes": {"type": "string"},
+                            "catchphrases": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                    },
+                },
+                "glossary": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["source_term", "target_term", "notes"],
+                        "properties": {
+                            "source_term": {"type": "string"},
+                            "target_term": {"type": "string"},
+                            "notes": {"type": "string"},
+                        },
+                    },
+                },
+                "general_tone_notes": {"type": "string"},
+            },
+        },
+    },
+}
+
+
+def _build_translate_response_format(expected_ids: list[str]) -> dict[str, Any]:
+    seg_id_schema: dict[str, Any] = {"type": "string"}
+    if expected_ids:
+        seg_id_schema["enum"] = list(expected_ids)
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "BatchTranslations",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["translations"],
+                "properties": {
+                    "translations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["segment_id", "translated_text"],
+                            "properties": {
+                                "segment_id": seg_id_schema,
+                                "translated_text": {"type": "string"},
+                            },
+                        },
+                    }
+                },
+            },
+        },
+    }
+
+
+def _normalize_style_guide_dict(
+    parsed: Any,
+    *,
+    series_id: str,
+    source_lang: str,
+    target_lang: str,
+    fallback_speaker_ids: list[str],
+) -> dict[str, Any]:
+    if not isinstance(parsed, dict):
+        raise SidecarError(
+            code="LLM_SCHEMA_MISMATCH",
+            step="extract-bible",
+            message="Expected a JSON object for SeriesStyleGuide.",
+            status_code=502,
+            retriable=True,
+        )
+
+    raw_chars = parsed.get("characters")
+    if not isinstance(raw_chars, list):
+        raise SidecarError(
+            code="LLM_SCHEMA_MISMATCH",
+            step="extract-bible",
+            message="SeriesStyleGuide JSON missing 'characters' array.",
+            status_code=502,
+            retriable=True,
+        )
+
+    clean_chars: list[dict[str, Any]] = []
+    for idx, ch in enumerate(raw_chars, start=1):
+        if not isinstance(ch, dict):
+            continue
+        default_spk = (
+            fallback_speaker_ids[idx - 1]
+            if (idx - 1) < len(fallback_speaker_ids)
+            else f"{target_lang.upper()}_CHAR_{idx:02d}"
+        )
+        spk_id = str(ch.get("speaker_id") or "").strip() or default_spk
+        cname = str(ch.get("canonical_name") or "").strip() or f"Character {idx}"
+        gender = str(ch.get("grammatical_gender") or "unspecified").strip()
+        reg_notes = str(ch.get("register_notes") or "").strip()
+        raw_cp = ch.get("catchphrases")
+        catchphrases = (
+            [str(x).strip() for x in raw_cp if str(x).strip()]
+            if isinstance(raw_cp, list)
+            else []
+        )
+        clean_chars.append(
+            {
+                "speaker_id": spk_id,
+                "canonical_name": cname,
+                "grammatical_gender": gender,
+                "register_notes": reg_notes,
+                "catchphrases": catchphrases,
+            }
+        )
+
+    raw_glossary = parsed.get("glossary")
+    clean_glossary: list[dict[str, str]] = []
+    if isinstance(raw_glossary, list):
+        for g in raw_glossary:
+            if not isinstance(g, dict):
+                continue
+            st = str(g.get("source_term") or "").strip()
+            tt = str(g.get("target_term") or "").strip()
+            if not st or not tt:
+                continue
+            clean_glossary.append(
+                {
+                    "source_term": st,
+                    "target_term": tt,
+                    "notes": str(g.get("notes") or "").strip(),
+                }
+            )
+
+    tone_notes = str(
+        parsed.get("general_tone_notes")
+        or parsed.get("description")
+        or ""
+    ).strip()
+
+    return {
+        "series_id": series_id,
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "characters": clean_chars,
+        "glossary": clean_glossary,
+        "general_tone_notes": tone_notes,
+    }
+
 
 def _extract_json_payload(raw_content: str, *, step: str) -> Any:
     text = raw_content.strip()
@@ -109,6 +284,7 @@ class OpenAICompatibleLLMAdapter:
         model: str,
         messages: list[dict[str, str]],
         step: str,
+        response_format: dict[str, Any] | None = None,
     ) -> str:
         url = f"{self._base_url}/chat/completions"
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -116,18 +292,25 @@ class OpenAICompatibleLLMAdapter:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        payload = {
+        def _post(body: dict[str, Any]) -> httpx.Response:
+            if self._client is not None:
+                return self._client.post(url, headers=headers, json=body, timeout=self._timeout_s)
+            with httpx.Client(timeout=self._timeout_s) as client:
+                return client.post(url, headers=headers, json=body)
+
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": 0.2,
         }
+        if response_format is not None:
+            payload["response_format"] = response_format
 
         try:
-            if self._client is not None:
-                resp = self._client.post(url, headers=headers, json=payload, timeout=self._timeout_s)
-            else:
-                with httpx.Client(timeout=self._timeout_s) as client:
-                    resp = client.post(url, headers=headers, json=payload)
+            resp = _post(payload)
+            if resp.status_code in {400, 422} and response_format is not None:
+                fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
+                resp = _post(fallback_payload)
         except httpx.HTTPError as exc:
             raise SidecarError(
                 code="LLM_UPSTREAM_UNREACHABLE",
@@ -205,16 +388,18 @@ class OpenAICompatibleLLMAdapter:
                     {"role": "user", "content": json.dumps(payload_obj, ensure_ascii=False)},
                 ],
                 step="extract-bible",
+                response_format=_STYLE_GUIDE_RESPONSE_FORMAT,
             )
             try:
                 parsed = _extract_json_payload(raw, step="extract-bible")
-                if isinstance(parsed, dict):
-                    parsed.setdefault("series_id", series_id)
-                    parsed.setdefault("source_lang", source_lang)
-                    parsed.setdefault("target_lang", target_lang)
-                    parsed.setdefault("glossary", [])
-                    parsed.setdefault("general_tone_notes", "")
-                return SeriesStyleGuide.model_validate(parsed)
+                normalized = _normalize_style_guide_dict(
+                    parsed,
+                    series_id=series_id,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    fallback_speaker_ids=speaker_ids,
+                )
+                return SeriesStyleGuide.model_validate(normalized)
             except ValidationError as exc:
                 last_err = SidecarError(
                     code="LLM_SCHEMA_MISMATCH",
@@ -224,14 +409,16 @@ class OpenAICompatibleLLMAdapter:
                     retriable=True,
                 )
             except SidecarError as exc:
-                if exc.code != "LLM_INVALID_JSON":
+                if exc.code not in {"LLM_INVALID_JSON", "LLM_SCHEMA_MISMATCH"}:
                     raise
                 last_err = exc
 
             if attempt < _MAX_BATCH_RETRIES and last_err is not None:
                 retry_note = (
-                    f"Previous output failed validation ({last_err.code}). "
-                    "Return ONLY a valid SeriesStyleGuide JSON object with non-empty canonical_name strings."
+                    f"Previous output failed ({last_err.code}: {last_err.message[:200]}). "
+                    "Return a JSON object with keys: characters (list of speaker_id, canonical_name, "
+                    "grammatical_gender, register_notes, catchphrases), glossary (list of source_term, "
+                    "target_term, notes), and general_tone_notes."
                 )
                 continue
             break
@@ -268,6 +455,7 @@ class OpenAICompatibleLLMAdapter:
                     {"role": "user", "content": json.dumps(payload_obj, ensure_ascii=False)},
                 ],
                 step="translate",
+                response_format=_build_translate_response_format(expected_ids),
             )
             try:
                 parsed = _extract_json_payload(raw, step="translate")

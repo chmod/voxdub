@@ -1077,4 +1077,141 @@ def test_audio_ml_worker_bridge_drains_large_stderr_without_pipe_deadlock(
     bridge.shutdown()
 
 
+def test_openai_llm_adapter_sends_strict_json_schema_and_handles_extra_keys_or_400_fallback() -> None:
+    import httpx
+    from voxdub_sidecar.llm.openai_compat import OpenAICompatibleLLMAdapter
+    from voxdub_sidecar.models import (
+        CharacterVoiceProfile,
+        EmotionTag,
+        MappingTable,
+        SpeakerBank,
+        TranscriptSegment,
+        VoiceRefClip,
+    )
+
+    seen_requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append(body)
+        # First call: simulate server returning extra hallucinated keys like qwen2.5 did without GBNF
+        if len(seen_requests) == 1:
+            noisy = {
+                "canonical_name": "Whispering_Wonder",
+                "description": "Extra key that extra=forbid would reject",
+                "emotions": ["whisper", "neutral"],
+                "text_examples": [{"emotion": "whisper", "text": "Γεια"}],
+                "characters": [
+                    {
+                        "speaker_id": "EL_CHAR_01",
+                        "canonical_name": "",
+                        "grammatical_gender": "feminine",
+                        "register_notes": "Warm narrator",
+                        "catchphrases": ["Πάμε!"],
+                        "extra_char_field": "ignored",
+                    }
+                ],
+                "glossary": [
+                    {"source_term": "castle", "target_term": "κάστρο", "notes": "", "extra": 1},
+                    {"source_term": "", "target_term": "", "notes": "empty"},
+                ],
+                "general_tone_notes": "Storybook cartoon",
+            }
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps(noisy, ensure_ascii=False)}}]},
+            )
+        # Second call (/translate): simulate an older server rejecting response_format with HTTP 400 once
+        if len(seen_requests) == 2 and "response_format" in body:
+            return httpx.Response(400, json={"error": "response_format json_schema unsupported"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "translations": [
+                                        {
+                                            "segment_id": "seg_0001",
+                                            "translated_text": "Η σημερινή περιπέτεια ξεκινά στο μικρό κάστρο.",
+                                        }
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    adapter = OpenAICompatibleLLMAdapter(
+        base_url="http://127.0.0.1:11434/v1",
+        client=httpx.Client(transport=transport),
+    )
+
+    bank = SpeakerBank(
+        series_id="series_test",
+        target_lang="el",
+        characters=[
+            CharacterVoiceProfile(
+                speaker_id="EL_CHAR_01",
+                display_name="Character 1",
+                clips=[
+                    VoiceRefClip(
+                        clip_id="c1",
+                        wav_path="/tmp/c1.wav",
+                        duration_ms=4000,
+                        emotion=EmotionTag.NEUTRAL,
+                        energy_db=-16.0,
+                    )
+                ],
+            )
+        ],
+    )
+
+    guide = adapter.extract_style_guide(
+        series_id="series_test",
+        source_lang="en",
+        target_lang="el",
+        reference_segments=[],
+        speaker_bank=bank,
+        model="qwen2.5:14b",
+    )
+    assert seen_requests[0].get("response_format", {}).get("type") == "json_schema"
+    assert guide.characters[0].speaker_id == "EL_CHAR_01"
+    assert guide.characters[0].canonical_name != ""
+    assert len(guide.glossary) == 1
+    assert guide.glossary[0].target_term == "κάστρο"
+
+    segs = [
+        TranscriptSegment(
+            segment_id="seg_0001",
+            start_ms=942,
+            end_ms=5888,
+            duration_budget_ms=4946,
+            source_speaker_cluster="SRC_SPK_01",
+            emotion=EmotionTag.NEUTRAL,
+            source_text="Today's adventure starts at the little castle.",
+            translated_text=None,
+            synthesized_wav_path=None,
+        )
+    ]
+    out = adapter.translate_segments(
+        source_lang="en",
+        target_lang="el",
+        segments=segs,
+        style_guide=guide,
+        mapping=MappingTable(job_id="j1", entries=[]),
+        model="qwen2.5:14b",
+    )
+    assert seen_requests[1].get("response_format", {}).get("type") == "json_schema"
+    assert "response_format" not in seen_requests[2]
+    assert out[0].translated_text == "Η σημερινή περιπέτεια ξεκινά στο μικρό κάστρο."
+
+
+
 
