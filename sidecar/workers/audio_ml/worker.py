@@ -23,6 +23,7 @@ import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
 import torchaudio  # noqa: E402
 
+from voxdub_sidecar.asr.whisperx_adapter import cluster_segment_embeddings  # noqa: E402
 from voxdub_sidecar.diarization.pyannote_adapter import strip_overlapping_turns  # noqa: E402
 from voxdub_sidecar.hf_auth import (  # noqa: E402
     PYANNOTE_DIARIZATION_URL,
@@ -276,15 +277,30 @@ class _WorkerRuntime:
                 for seg, _, spk in diarization.itertracks(yield_label=True)
             ]
             clean_turns = strip_overlapping_turns(raw_turns, min_duration_s=min_turn_s)
-            mono_emb = _load_mono_resampled(wav_path, emb_sr)
+            # Split turns > 6.5s into <= 5.5s windows so rapid cartoon turn-taking cannot glue 2+ voices into 11s
+            bounded_turns: list[tuple[float, float, str]] = []
+            for ts, te, tspk in clean_turns:
+                cur = ts
+                while (te - cur) > 6.5:
+                    bounded_turns.append((cur, cur + 5.5, tspk))
+                    cur += 5.5
+                if (te - cur) >= min(min_turn_s, 1.5):
+                    bounded_turns.append((cur, te, tspk))
+            if not bounded_turns:
+                bounded_turns = clean_turns
 
-            for start_s, end_s, spk in clean_turns:
+            mono_emb = _load_mono_resampled(wav_path, emb_sr)
+            ep_candidates: list[tuple[float, dict[str, Any]]] = []
+
+            for start_s, end_s, spk in bounded_turns:
                 s_idx = max(0, int(round(start_s * emb_sr)))
                 e_idx = min(len(mono_emb), max(s_idx + 1, int(round(end_s * emb_sr))))
                 crop = mono_emb[s_idx:e_idx]
                 vec: np.ndarray | None = None
+                half_cos = 1.0
 
                 if emb_helper is not None and len(crop) > 0:
+                    raw_crop = crop
                     if len(crop) < min_samples:
                         reps = (min_samples + len(crop) - 1) // len(crop)
                         crop = np.tile(crop, reps)[:min_samples]
@@ -294,6 +310,21 @@ class _WorkerRuntime:
                         cand = np.asarray(raw_vec, dtype=np.float32).reshape(-1)
                         if np.all(np.isfinite(cand)) and float(np.linalg.norm(cand)) > 1e-8:
                             vec = cand
+                            # Half-vs-half speaker purity check on >= 3.6s clips
+                            if len(raw_crop) >= max(2 * min_samples, int(3.6 * emb_sr)):
+                                mid = len(raw_crop) // 2
+                                h1 = np.asarray(
+                                    emb_helper(torch.from_numpy(raw_crop[:mid][None, None, :].copy()))[0],
+                                    dtype=np.float64,
+                                ).reshape(-1)
+                                h2 = np.asarray(
+                                    emb_helper(torch.from_numpy(raw_crop[mid:][None, None, :].copy()))[0],
+                                    dtype=np.float64,
+                                ).reshape(-1)
+                                n1 = float(np.linalg.norm(h1))
+                                n2 = float(np.linalg.norm(h2))
+                                if n1 > 1e-8 and n2 > 1e-8:
+                                    half_cos = float(np.dot(h1 / n1, h2 / n2))
                     except Exception:
                         vec = None
 
@@ -301,14 +332,20 @@ class _WorkerRuntime:
                     vec = ep_centroids[spk]
 
                 if vec is not None and np.all(np.isfinite(vec)):
-                    extracted_turns.append(
-                        {
-                            "episode_idx": ep_idx,
-                            "start_s": start_s,
-                            "end_s": end_s,
-                            "embedding": vec.tolist(),
-                        }
+                    ep_candidates.append(
+                        (
+                            half_cos,
+                            {
+                                "episode_idx": ep_idx,
+                                "start_s": start_s,
+                                "end_s": end_s,
+                                "embedding": vec.tolist(),
+                            },
+                        )
                     )
+
+            pure_ep = [item for cos_score, item in ep_candidates if cos_score >= 0.54]
+            extracted_turns.extend(pure_ep if pure_ep else [item for _, item in ep_candidates])
 
             _flush_memory()
 
@@ -372,9 +409,10 @@ class _WorkerRuntime:
                     _flush_memory()
 
         speaker_embeddings: dict[str, list[float]] = {}
-        if diarize and hf_token:
+        raw_segs = list(result.get("segments") or [])
+        if diarize and hf_token and raw_segs:
             print(
-                f"[audio_ml] Running pyannote speaker diarization on {wav_path.name}...",
+                f"[audio_ml] Extracting per-segment pyannote speaker embeddings on {wav_path.name} ({len(raw_segs)} segment(s))...",
                 file=sys.stderr,
                 flush=True,
             )
@@ -384,37 +422,75 @@ class _WorkerRuntime:
 
             pyannote_pipeline = _load_pyannote_pipeline(str(hf_token), step="transcribe")
             try:
-                diar_out = pyannote_pipeline(
-                    {"waveform": torch.from_numpy(audio_16k[None, :].copy()), "sample_rate": 16000},
-                    return_embeddings=True,
-                )
-                if isinstance(diar_out, tuple):
-                    diarization, spk_embs = diar_out
-                elif hasattr(diar_out, "speaker_diarization"):
-                    diarization = diar_out.speaker_diarization
-                    spk_embs = getattr(diar_out, "speaker_embeddings", None)
-                else:
-                    diarization = diar_out
-                    spk_embs = None
+                emb_helper = getattr(pyannote_pipeline, "_embedding", None)
+                if emb_helper is not None and len(raw_segs) >= 2:
+                    emb_sr = int(getattr(emb_helper, "sample_rate", 16000))
+                    min_samples = max(int(0.6 * emb_sr), int(getattr(emb_helper, "min_num_samples", 8000)))
+                    mono_emb = audio_16k if emb_sr == 16000 else _load_mono_resampled(wav_path, emb_sr)
 
-                rows = list(diarization.itertracks(yield_label=True))
-                if rows:
-                    diarize_df = pd.DataFrame(rows, columns=["segment", "label", "speaker"])
-                    diarize_df["start"] = diarize_df["segment"].apply(lambda s: float(s.start))
-                    diarize_df["end"] = diarize_df["segment"].apply(lambda s: float(s.end))
-                    if spk_embs is not None:
-                        for idx, spk_label in enumerate(diarization.labels()):
-                            if idx < len(spk_embs):
-                                vec = np.asarray(spk_embs[idx], dtype=np.float32).reshape(-1)
-                                if np.all(np.isfinite(vec)):
-                                    speaker_embeddings[str(spk_label)] = vec.tolist()
+                    seg_embs: list[np.ndarray | None] = []
+                    for seg in raw_segs:
+                        s_sec = max(0.0, float(seg.get("start") or 0.0))
+                        e_sec = max(s_sec + 0.05, float(seg.get("end") or s_sec))
+                        s_idx = max(0, int(round(s_sec * emb_sr)))
+                        e_idx = min(len(mono_emb), max(s_idx + 1, int(round(e_sec * emb_sr))))
+                        crop = mono_emb[s_idx:e_idx]
+                        if len(crop) == 0:
+                            seg_embs.append(None)
+                            continue
+                        if len(crop) < min_samples:
+                            reps = (min_samples + len(crop) - 1) // len(crop)
+                            crop = np.tile(crop, reps)[:min_samples]
+                        try:
+                            raw_vec = emb_helper(torch.from_numpy(crop[None, None, :].copy()))[0]
+                            cand = np.asarray(raw_vec, dtype=np.float32).reshape(-1)
+                            if np.all(np.isfinite(cand)) and float(np.linalg.norm(cand)) > 1e-8:
+                                seg_embs.append(cand)
+                            else:
+                                seg_embs.append(None)
+                        except Exception:
+                            seg_embs.append(None)
 
-                    result = whisperx.assign_word_speakers(
-                        diarize_df,
-                        result,
-                        speaker_embeddings=speaker_embeddings or None,
-                        fill_nearest=True,
+                    clustered_segs, speaker_embeddings = cluster_segment_embeddings(
+                        raw_segs,
+                        seg_embs,
+                        anchor_min_duration_s=1.1,
+                        distance_threshold=0.62,
+                        min_anchor_cluster_size=3,
                     )
+                    result["segments"] = clustered_segs
+                else:
+                    diar_out = pyannote_pipeline(
+                        {"waveform": torch.from_numpy(audio_16k[None, :].copy()), "sample_rate": 16000},
+                        return_embeddings=True,
+                    )
+                    if isinstance(diar_out, tuple):
+                        diarization, spk_embs = diar_out
+                    elif hasattr(diar_out, "speaker_diarization"):
+                        diarization = diar_out.speaker_diarization
+                        spk_embs = getattr(diar_out, "speaker_embeddings", None)
+                    else:
+                        diarization = diar_out
+                        spk_embs = None
+
+                    rows = list(diarization.itertracks(yield_label=True))
+                    if rows:
+                        diarize_df = pd.DataFrame(rows, columns=["segment", "label", "speaker"])
+                        diarize_df["start"] = diarize_df["segment"].apply(lambda s: float(s.start))
+                        diarize_df["end"] = diarize_df["segment"].apply(lambda s: float(s.end))
+                        if spk_embs is not None:
+                            for idx, spk_label in enumerate(diarization.labels()):
+                                if idx < len(spk_embs):
+                                    vec = np.asarray(spk_embs[idx], dtype=np.float32).reshape(-1)
+                                    if np.all(np.isfinite(vec)):
+                                        speaker_embeddings[str(spk_label)] = vec.tolist()
+
+                        result = whisperx.assign_word_speakers(
+                            diarize_df,
+                            result,
+                            speaker_embeddings=speaker_embeddings or None,
+                            fill_nearest=True,
+                        )
             finally:
                 del pyannote_pipeline
                 _flush_memory()

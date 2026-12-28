@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from typing import Any
 
 import httpx
@@ -30,6 +31,27 @@ _GREEK_SYLLABLE_RE = re.compile(
 def count_greek_syllables(text: str) -> int:
     """Estimate spoken Greek (or Latin fallback) syllable nuclei count for dubbing duration checks."""
     return len(_GREEK_SYLLABLE_RE.findall(text))
+
+
+def evict_local_ollama_model(base_url: str, model: str, *, timeout_s: float = 4.0) -> bool:
+    """Free a resident local Ollama model from unified GPU memory (`keep_alive: 0`) before TTS/ASR loads."""
+    if not model.strip():
+        return False
+    parsed = urllib.parse.urlparse(base_url.strip())
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost"}:
+        return False
+    if parsed.port != 11434:
+        return False
+    root = f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        with httpx.Client(timeout=timeout_s) as client:
+            resp = client.post(
+                f"{root}/api/generate",
+                json={"model": model, "prompt": "", "keep_alive": 0},
+            )
+            return resp.status_code < 400
+    except Exception:
+        return False
 
 _BIBLE_SAMPLE_LIMIT = 120
 _BIBLE_MAX_SPEAKERS = 16
@@ -558,6 +580,7 @@ class OpenAICompatibleLLMAdapter:
 
         lang_idiom_rule = (
             "Write 100% natural, grammatically correct, everyday spoken Modern Greek (Ελληνικά) suitable for children's cartoons. "
+            "Translate cheers and interjections idiomatically for children (e.g. 'Yay!' / 'Hooray!' -> 'Ζήτω!', never 'Υπέρ!'). "
             "NEVER invent nonexistent or archaic words, NEVER mistranslate days of the week or common nouns, and NEVER add extra filler/singing words. "
             if target_lang.lower() == "el"
             else f"Write 100% natural, grammatically correct, everyday spoken '{target_lang}' suitable for cartoons. Never add filler words. "

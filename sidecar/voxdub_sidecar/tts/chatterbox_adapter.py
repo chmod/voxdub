@@ -8,6 +8,7 @@ import inspect
 import os
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,34 @@ def prepare_text_for_chatterbox(text: str, target_lang: str) -> str:
         # whereas Chatterbox's English `punc_norm` replaces ';' with ',' (causing post-comma babble!).
         cleaned = cleaned.replace("\u037e", "?").replace(";", "?")
     return cleaned
+
+
+def ensure_nfkd_multilingual_tokenizer(model: Any) -> None:
+    """Restore ResembleAI's training-time NFKD normalization on `chatterbox-mlx`'s MTLTokenizer.
+
+    `chatterbox-mlx` changed `MTLTokenizer.preprocess_text` from `NFKD` to `NFC`, which routes
+    composed Greek accented vowels (`ά, έ, ή, ί, ό, ύ, ώ` -> IDs 2395..2401) to untrained
+    embedding rows instead of trained base letters + combining diacritics (`U+0301` ID 764).
+    """
+    tok = getattr(model, "tokenizer", None)
+    if tok is None or getattr(tok, "_voxdub_nfkd_patched", False):
+        return
+    if not hasattr(tok, "preprocess_text"):
+        return
+
+    def _nfkd_preprocess_text(
+        raw_text: str,
+        language_id: str | None = None,
+        lowercase: bool = True,
+        normalize_unicode: bool = True,
+    ) -> str:
+        out = raw_text.lower() if lowercase else raw_text
+        if normalize_unicode:
+            out = unicodedata.normalize("NFKD", out)
+        return out
+
+    tok.preprocess_text = _nfkd_preprocess_text
+    tok._voxdub_nfkd_patched = True
 
 
 def _compact_internal_dead_pauses(
@@ -171,6 +200,7 @@ class ChatterboxMultilingualAdapter:
         self._model: Any = None
         self._worker_cmd: str | None = None
         self._active_ref_wav: str | None = None
+        self._conds_cache: dict[str, Any] = {}
         self._norm_ref_cache: dict[str, Path] = {}
         self._norm_ref_dir: tempfile.TemporaryDirectory[str] | None = None
 
@@ -186,6 +216,19 @@ class ChatterboxMultilingualAdapter:
             mono = np.mean(data, axis=1).astype(np.float32)
             if mono.size == 0 or float(np.max(np.abs(mono))) < 1e-6:
                 return str(ref_wav_path)
+            # Keep at most the highest-SNR 6.0s contiguous slice so multi-turn clips never bleed voices
+            max_prompt_samples = int(6.0 * int(sr))
+            if mono.size > int(6.5 * int(sr)) and max_prompt_samples > 0:
+                sq = np.square(mono, dtype=np.float64)
+                csum = np.empty(len(mono) + 1, dtype=np.float64)
+                csum[0] = 0.0
+                np.cumsum(sq, out=csum[1:])
+                hop = max(1, int(0.1 * int(sr)))
+                starts = np.arange(0, len(mono) - max_prompt_samples + 1, hop)
+                if starts.size > 0:
+                    energies = csum[starts + max_prompt_samples] - csum[starts]
+                    best_start = int(starts[int(np.argmax(energies))])
+                    mono = mono[best_start : best_start + max_prompt_samples]
             normed = normalize_speech_audio(
                 mono,
                 sample_rate=int(sr),
@@ -242,8 +285,10 @@ class ChatterboxMultilingualAdapter:
 
                 device = "mps" if detect_compute_device() in {"mlx", "mps"} else "cpu"
                 self._model = ChatterboxMultilingualTTSMLX.from_pretrained(device=device)
+                ensure_nfkd_multilingual_tokenizer(self._model)
                 self._backend = "mlx"
                 self._active_ref_wav = None
+                self._conds_cache.clear()
                 self.is_loaded = True
                 return
             except Exception as exc:
@@ -277,6 +322,7 @@ class ChatterboxMultilingualAdapter:
                     self._model = model_cls(repo_id)
                 self._backend = "mlx"
                 self._active_ref_wav = None
+                self._conds_cache.clear()
                 self.is_loaded = True
                 return
             except Exception as exc:
@@ -312,6 +358,7 @@ class ChatterboxMultilingualAdapter:
         self._backend = None
         self._worker_cmd = None
         self._active_ref_wav = None
+        self._conds_cache.clear()
         self._norm_ref_cache.clear()
         if self._norm_ref_dir is not None:
             try:
@@ -353,6 +400,7 @@ class ChatterboxMultilingualAdapter:
 
         t0 = time.perf_counter()
         try:
+            ensure_nfkd_multilingual_tokenizer(self._model)
             ref_str = self._get_normalized_ref_path(ref_wav_path)
             gen_kwargs: dict[str, Any] = {
                 "language_id": target_lang.lower(),
@@ -360,11 +408,17 @@ class ChatterboxMultilingualAdapter:
                 "cfg_weight": params["cfg_weight"],
             }
             if hasattr(self._model, "prepare_conditionals"):
-                if self._active_ref_wav != ref_str:
+                if ref_str in self._conds_cache and hasattr(self._model, "conds"):
+                    if self._active_ref_wav != ref_str:
+                        self._model.conds = self._conds_cache[ref_str]
+                        self._active_ref_wav = ref_str
+                elif self._active_ref_wav != ref_str:
                     self._model.prepare_conditionals(
                         ref_str,
                         exaggeration=params["exaggeration"],
                     )
+                    if getattr(self._model, "conds", None) is not None:
+                        self._conds_cache[ref_str] = self._model.conds
                     self._active_ref_wav = ref_str
                 gen_kwargs["audio_prompt_path"] = None
             else:

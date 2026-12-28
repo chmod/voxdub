@@ -1417,6 +1417,154 @@ def test_greek_question_mark_norm_internal_pause_compaction_and_overlong_shorten
     assert res[0].translated_text == "Συγνώμη, άργησα λίγο."
 
 
+def test_chatterbox_nfkd_greek_tokenizer_patch_and_per_segment_speaker_clustering() -> None:
+    import unicodedata
+
+    from voxdub_sidecar.asr.whisperx_adapter import cluster_segment_embeddings
+    from voxdub_sidecar.diarization.pyannote_adapter import _candidate_clip_windows, EpisodeTurnEmbedding
+    from voxdub_sidecar.tts.chatterbox_adapter import ensure_nfkd_multilingual_tokenizer
+
+    # 1. chatterbox-mlx overrides MTLTokenizer.preprocess_text with NFC, routing Greek 'ά','έ','ή','ί','ό','ύ','ώ'
+    # to untrained token IDs 2395..2401. ensure_nfkd_multilingual_tokenizer must enforce NFKD decomposition!
+    class FakeBrokenMlxTokenizer:
+        def preprocess_text(
+            self,
+            raw_text: str,
+            language_id: str | None = None,
+            lowercase: bool = True,
+            normalize_unicode: bool = True,
+        ) -> str:
+            t = raw_text.lower() if lowercase else raw_text
+            return unicodedata.normalize("NFC", t) if normalize_unicode else t
+
+    class FakeModel:
+        def __init__(self) -> None:
+            self.tokenizer = FakeBrokenMlxTokenizer()
+
+    fake_model = FakeModel()
+    assert "\u0301" not in fake_model.tokenizer.preprocess_text("Σήμερα είμαι λίγο αργοπορημένος.", language_id="el")
+
+    ensure_nfkd_multilingual_tokenizer(fake_model)
+    out_el = fake_model.tokenizer.preprocess_text("Σήμερα είμαι λίγο αργοπορημένος.", language_id="el")
+    # Every Greek accented vowel must decompose into base Greek letter + combining acute U+0301 (zero precomposed tonos chars)!
+    assert "\u0301" in out_el
+    composed_greek_accents = set("άέήίόύώϊϋΐΰΆΈΉΊΌΎΏΪΫ")
+    assert not any(ch in composed_greek_accents for ch in out_el)
+
+    # 2. Candidate voice bank clip windows must stay <= 6.5s so multi-character rapid cartoon dialogue never merges 4 voices into 11s
+    long_turn = [EpisodeTurnEmbedding(0, 0.0, 14.0, np.array([1.0, 0.0], dtype=np.float32))]
+    windows = _candidate_clip_windows(long_turn, max_clips=6)
+    assert windows
+    assert all((end_s - start_s) <= 6.51 for (_, start_s, end_s) in windows)
+
+    # 3. Anchor-based per-segment speaker clustering separates 3 distinct cartoon voices and assigns short (<1.1s) exclamations accurately
+    raw_segs = [
+        {"start": 0.0, "end": 2.2, "text": "Yes sorry I am late"},
+        {"start": 2.4, "end": 4.5, "text": "I brought breakfast"},
+        {"start": 4.6, "end": 6.2, "text": "Egg and baked beans"},
+        {"start": 6.5, "end": 8.0, "text": "But today is Tuesday"},
+        {"start": 8.2, "end": 10.0, "text": "We have muffins on Tuesday"},
+        {"start": 10.2, "end": 12.5, "text": "You work too hard"},
+        {"start": 12.6, "end": 13.0, "text": "Was it?"},  # short 0.4s exclamation by speaker A!
+        {"start": 13.2, "end": 14.8, "text": "That was yesterday"},
+        {"start": 15.0, "end": 16.5, "text": "No I cannot drive"},
+        {"start": 16.7, "end": 18.2, "text": "Not my job at all"},
+    ]
+    vec_a = np.array([1.0, 0.05, 0.0], dtype=np.float32)
+    vec_b = np.array([0.04, 1.0, 0.0], dtype=np.float32)
+    vec_c = np.array([0.0, 0.03, 1.0], dtype=np.float32)
+    seg_embs = [
+        vec_a, vec_a * 0.99, vec_a * 1.01,
+        vec_b, vec_b * 0.98, vec_b * 1.02,
+        vec_a + np.array([0.0, 0.08, 0.0], dtype=np.float32),  # short exclamation matches speaker A
+        vec_c, vec_c * 0.99, vec_c * 1.01,
+    ]
+    labeled_segs, spk_embs = cluster_segment_embeddings(
+        raw_segs,
+        seg_embs,
+        anchor_min_duration_s=1.1,
+        distance_threshold=0.62,
+        min_anchor_cluster_size=3,
+    )
+    assert len(spk_embs) == 3
+    assert labeled_segs[0]["speaker"] == labeled_segs[1]["speaker"] == labeled_segs[2]["speaker"]
+    assert labeled_segs[6]["speaker"] == labeled_segs[0]["speaker"]  # short exclamation assigned to speaker A!
+    assert labeled_segs[3]["speaker"] == labeled_segs[4]["speaker"] == labeled_segs[5]["speaker"]
+    assert labeled_segs[7]["speaker"] == labeled_segs[8]["speaker"] == labeled_segs[9]["speaker"]
+    assert len({labeled_segs[0]["speaker"], labeled_segs[3]["speaker"], labeled_segs[7]["speaker"]}) == 3
+
+
+def test_chatterbox_caches_conditionals_across_alternating_speakers_and_ollama_eviction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util as importlib_util
+    import sys
+    import types
+
+    from voxdub_sidecar.llm.openai_compat import evict_local_ollama_model
+    from voxdub_sidecar.tts.chatterbox_adapter import ChatterboxMultilingualAdapter
+
+    sr = 24000
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    ref_a = tmp_path / "char_a.wav"
+    ref_b = tmp_path / "char_b.wav"
+    sf.write(ref_a, 0.2 * np.sin(2.0 * np.pi * 220.0 * t), sr)
+    sf.write(ref_b, 0.2 * np.sin(2.0 * np.pi * 330.0 * t), sr)
+
+    prep_calls: list[str] = []
+    seen_conds_during_gen: list[str] = []
+
+    class FakeAlternatingMLXModel:
+        sr = 24000
+        conds = None
+
+        @classmethod
+        def from_pretrained(cls, **kwargs):
+            return cls()
+
+        def prepare_conditionals(self, wav_fpath: str, exaggeration: float = 0.5) -> None:
+            prep_calls.append(wav_fpath)
+            self.conds = {"ref": wav_fpath}
+
+        def generate(self, text: str, **kwargs):
+            seen_conds_during_gen.append(self.conds["ref"])
+            return np.full((1, 4800), 0.12, dtype=np.float32)
+
+    fake_pkg = types.ModuleType("chatterbox")
+    fake_pkg.__path__ = []
+    fake_mlx_mod = types.ModuleType("chatterbox.mtl_tts_mlx")
+    fake_mlx_mod.ChatterboxMultilingualTTSMLX = FakeAlternatingMLXModel
+
+    monkeypatch.setitem(sys.modules, "chatterbox", fake_pkg)
+    monkeypatch.setitem(sys.modules, "chatterbox.mtl_tts_mlx", fake_mlx_mod)
+    monkeypatch.setattr(
+        importlib_util,
+        "find_spec",
+        lambda name, *a, **kw: types.SimpleNamespace(name=name)
+        if name in {"chatterbox", "chatterbox.mtl_tts_mlx"}
+        else None,
+    )
+
+    cb = ChatterboxMultilingualAdapter()
+    cb.load()
+    # Alternate A -> B -> A -> B: prepare_conditionals MUST run only ONCE for A and ONCE for B (2 total, NOT 4!)
+    cb.synthesize("Γεια!", "el", ref_a, EmotionTag.NEUTRAL, tmp_path / "o1.wav")
+    cb.synthesize("Καλημέρα!", "el", ref_b, EmotionTag.NEUTRAL, tmp_path / "o2.wav")
+    cb.synthesize("Πάμε!", "el", ref_a, EmotionTag.EXCITED, tmp_path / "o3.wav")
+    cb.synthesize("Ναι!", "el", ref_b, EmotionTag.EXCITED, tmp_path / "o4.wav")
+    assert len(prep_calls) == 2
+    assert seen_conds_during_gen[0] == seen_conds_during_gen[2]
+    assert seen_conds_during_gen[1] == seen_conds_during_gen[3]
+    assert seen_conds_during_gen[0] != seen_conds_during_gen[1]
+
+    # Non-Ollama ports (e.g. :8000 or remote hosts) must be ignored cleanly by evict_local_ollama_model
+    assert evict_local_ollama_model("http://example.com:11434/v1", "krikri") is False
+    assert evict_local_ollama_model("http://127.0.0.1:9999/v1", "krikri") is False
+
+
+
+
 
 
 

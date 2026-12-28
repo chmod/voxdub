@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from sklearn.cluster import AgglomerativeClustering
 
 from voxdub_sidecar.audio_stubs import _classify_emotion_and_energy, _read_audio_checked
 from voxdub_sidecar.diarization.pyannote_adapter import l2_normalize
@@ -14,6 +15,116 @@ from voxdub_sidecar.hf_auth import require_hf_token
 from voxdub_sidecar.memory import UnifiedMemoryCoordinator
 from voxdub_sidecar.models import TranscriptSegment
 from voxdub_sidecar.worker_bridge import AudioMLWorkerBridge
+
+
+def cluster_segment_embeddings(
+    raw_segments: list[dict[str, Any]],
+    segment_embeddings: list[np.ndarray | list[float] | None],
+    *,
+    anchor_min_duration_s: float = 1.1,
+    distance_threshold: float = 0.62,
+    min_anchor_cluster_size: int = 3,
+) -> tuple[list[dict[str, Any]], dict[str, list[float]]]:
+    """Cluster per-ASR-segment speaker embeddings via anchor-based cosine agglomerative clustering.
+
+    Avoids `pyannote/speaker-diarization-3.1`'s macro 2-speaker over-merging on fast multi-character
+    cartoon dialogue by clustering clean anchor utterances (>= `anchor_min_duration_s`) first, then
+    assigning all utterances (including short <1.1s exclamations) to their nearest anchor centroid.
+    """
+    if not raw_segments:
+        return [], {}
+
+    n = len(raw_segments)
+    valid_indices: list[int] = []
+    norm_vecs: list[np.ndarray] = []
+    durations: list[float] = []
+
+    for idx, seg in enumerate(raw_segments):
+        emb = segment_embeddings[idx] if idx < len(segment_embeddings) else None
+        if emb is None:
+            continue
+        arr = np.asarray(emb, dtype=np.float64).reshape(-1)
+        norm = float(np.linalg.norm(arr))
+        if arr.size == 0 or not np.all(np.isfinite(arr)) or norm <= 1e-8:
+            continue
+        start_s = float(seg.get("start") or 0.0)
+        end_s = max(start_s, float(seg.get("end") or start_s))
+        valid_indices.append(idx)
+        norm_vecs.append(arr / norm)
+        durations.append(max(0.05, end_s - start_s))
+
+    if not valid_indices:
+        fallback = [dict(s, speaker=str(s.get("speaker") or "SPEAKER_00")) for s in raw_segments]
+        return fallback, {}
+
+    embs_mat = np.stack(norm_vecs, axis=0)  # (M, D) float64
+    dur_arr = np.asarray(durations, dtype=np.float64)
+
+    if len(valid_indices) == 1:
+        labeled = [dict(s, speaker="SPEAKER_00") for s in raw_segments]
+        return labeled, {"SPEAKER_00": [round(float(x), 6) for x in embs_mat[0].tolist()]}
+
+    anchor_pos = [i for i, d in enumerate(durations) if d >= anchor_min_duration_s]
+    if len(anchor_pos) < 4:
+        anchor_pos = list(range(len(valid_indices)))
+
+    anchor_embs = embs_mat[anchor_pos]
+    anchor_durs = dur_arr[anchor_pos]
+
+    if len(anchor_pos) == 1:
+        anchor_labels = np.zeros(1, dtype=np.int64)
+    else:
+        anchor_labels = AgglomerativeClustering(
+            n_clusters=None,
+            metric="cosine",
+            linkage="average",
+            distance_threshold=distance_threshold,
+        ).fit_predict(anchor_embs)
+
+    uniq_ids, counts = np.unique(anchor_labels, return_counts=True)
+    qualifying = [int(u) for u, c in zip(uniq_ids, counts, strict=True) if int(c) >= min_anchor_cluster_size]
+    if not qualifying:
+        qualifying = [int(u) for u in uniq_ids]
+
+    centroids_f64: list[np.ndarray] = []
+    for cid in qualifying:
+        mask = anchor_labels == cid
+        weights = anchor_durs[mask][:, np.newaxis]
+        weighted_sum = np.sum(anchor_embs[mask] * weights, axis=0)
+        c_norm = float(np.linalg.norm(weighted_sum))
+        centroids_f64.append(weighted_sum / max(1e-12, c_norm))
+
+    centroid_mat = np.stack(centroids_f64, axis=0)  # (K, D) float64
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        sims = np.einsum("md,kd->mk", embs_mat, centroid_mat)
+    sims = np.nan_to_num(sims, nan=-1.0, posinf=1.0, neginf=-1.0)
+    best_cluster = np.argmax(sims, axis=1)
+
+    assigned_by_seg_idx: dict[int, str] = {}
+    for pos, seg_idx in enumerate(valid_indices):
+        assigned_by_seg_idx[seg_idx] = f"SPEAKER_{int(best_cluster[pos]):02d}"
+
+    labeled_segments: list[dict[str, Any]] = []
+    last_spk = assigned_by_seg_idx.get(valid_indices[0], "SPEAKER_00")
+    for idx, seg in enumerate(raw_segments):
+        spk = assigned_by_seg_idx.get(idx)
+        if spk is None:
+            # Nearest valid segment in index space
+            nearest_idx = min(valid_indices, key=lambda vi: abs(vi - idx))
+            spk = assigned_by_seg_idx.get(nearest_idx, last_spk)
+        last_spk = spk
+        updated = dict(seg)
+        updated["speaker"] = spk
+        labeled_segments.append(updated)
+
+    speaker_embeddings: dict[str, list[float]] = {}
+    used_speakers = {s["speaker"] for s in labeled_segments}
+    for k_idx, c_vec in enumerate(centroids_f64):
+        spk_key = f"SPEAKER_{k_idx:02d}"
+        if spk_key in used_speakers:
+            speaker_embeddings[spk_key] = [round(float(x), 6) for x in c_vec.tolist()]
+
+    return labeled_segments, speaker_embeddings
 
 
 def build_transcribe_output_from_raw(

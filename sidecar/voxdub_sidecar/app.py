@@ -18,6 +18,7 @@ from voxdub_sidecar.audio_stubs import (
 from voxdub_sidecar.diarization import PyAnnoteVoiceBanker
 from voxdub_sidecar.hf_auth import is_hf_token_configured
 from voxdub_sidecar.llm import build_llm_adapter
+from voxdub_sidecar.llm.openai_compat import evict_local_ollama_model
 from voxdub_sidecar.memory import UnifiedMemoryCoordinator
 from voxdub_sidecar.models import (
     DiarizeAndBankRequest,
@@ -285,14 +286,18 @@ def create_app(
         if req.llm_config.backend == "openai-compat":
             coordinator.unload_all()
         adapter = build_llm_adapter(req.llm_config)
-        return adapter.extract_style_guide(
-            series_id=req.series_id,
-            source_lang=req.source_lang,
-            target_lang=req.target_lang,
-            reference_segments=req.reference_segments,
-            speaker_bank=req.speaker_bank,
-            model=req.llm_config.bible_model,
-        )
+        try:
+            return adapter.extract_style_guide(
+                series_id=req.series_id,
+                source_lang=req.source_lang,
+                target_lang=req.target_lang,
+                reference_segments=req.reference_segments,
+                speaker_bank=req.speaker_bank,
+                model=req.llm_config.bible_model,
+            )
+        finally:
+            if req.llm_config.backend == "openai-compat":
+                evict_local_ollama_model(req.llm_config.base_url, req.llm_config.bible_model)
 
     @application.post(
         "/translate",
@@ -303,15 +308,19 @@ def create_app(
         if req.llm_config.backend == "openai-compat":
             coordinator.unload_all()
         adapter = build_llm_adapter(req.llm_config)
-        translated = adapter.translate_segments(
-            source_lang=req.source_lang,
-            target_lang=req.target_lang,
-            segments=req.segments,
-            style_guide=req.style_guide,
-            mapping=req.mapping,
-            model=req.llm_config.translate_model,
-        )
-        return TranslateResponse(segments=translated)
+        try:
+            translated = adapter.translate_segments(
+                source_lang=req.source_lang,
+                target_lang=req.target_lang,
+                segments=req.segments,
+                style_guide=req.style_guide,
+                mapping=req.mapping,
+                model=req.llm_config.translate_model,
+            )
+            return TranslateResponse(segments=translated)
+        finally:
+            if req.llm_config.backend == "openai-compat":
+                evict_local_ollama_model(req.llm_config.base_url, req.llm_config.translate_model)
 
     @application.post(
         "/synthesize",

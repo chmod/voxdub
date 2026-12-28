@@ -12,8 +12,8 @@ use voxdub_core::{
     AttestationMethod, DagStep, DubJobRequest, DubOrchestrator, HealthResponse, JobStore,
     LlmBackend, LlmJobConfig, MAPPING_USER_OVERRIDE_FILE, MapAction, MappingTable,
     PostTranscribeContext, ProgressEvent, ProgressPhase, RightsAttestation,
-    SeriesProfileBuildRequest, SidecarApi, SpeakerBank, SpeakerMapEntry, TranscriptSegment,
-     VoxdubError, atomic_write_json, compute_series_id, cosine_similarity,
+    SeriesProfileBuildRequest, SidecarApi, SpeakerBank, SpeakerMapEntry, StepStatus,
+    TranscriptSegment, VoxdubError, atomic_write_json, compute_series_id, cosine_similarity,
     load_valid_cached_series_profile, rank_source_clusters_by_duration, read_json_file,
     sha256_file,
 };
@@ -784,10 +784,7 @@ async fn execute_dub_run(args: DubRunArgs) -> anyhow::Result<()> {
                 load_valid_cached_series_profile(&store, sid)
                     .await?
                     .is_some()
-            } else if !reference_video_paths.is_empty()
-                && args.diarize_engine.as_str() == "pyannote"
-                && args.asr_engine.as_str() != "whisperx"
-            {
+            } else if !reference_video_paths.is_empty() {
                 let mut ref_shas = Vec::with_capacity(reference_video_paths.len());
                 for p in &reference_video_paths {
                     ref_shas.push(sha256_file(p)?);
@@ -800,8 +797,30 @@ async fn execute_dub_run(args: DubRunArgs) -> anyhow::Result<()> {
                 false
             };
 
+            let transcript_cached = if args.asr_engine.as_str() == "whisperx" {
+                let src_sha = sha256_file(&source_video_path)?;
+                let mut found = false;
+                for jid in store.list_job_ids().await? {
+                    if let Some(m) = store.get_job_manifest(&jid).await?
+                        && m.source_video_sha256 == src_sha
+                        && m.source_lang == args.source_lang
+                        && m.separate_engine.as_deref() == Some(args.separate_engine.as_str())
+                        && m.asr_engine.as_deref() == Some("whisperx")
+                        && let Some(rec) = store.get_step(&jid, DagStep::Transcribed).await?
+                        && rec.status == StepStatus::Completed
+                        && store.job_dir(&jid).join("source_segments.json").is_file()
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            } else {
+                false
+            };
+
             let needs_hf_token = (args.diarize_engine.as_str() == "pyannote" && !profile_cached)
-                || args.asr_engine.as_str() == "whisperx";
+                || (args.asr_engine.as_str() == "whisperx" && !transcript_cached);
             enforce_hf_token_preflight(&health, needs_hf_token)?;
         }
         Ok(())

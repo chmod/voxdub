@@ -95,7 +95,7 @@ def _candidate_clip_windows(
     *,
     max_clips: int = 6,
 ) -> list[tuple[int, float, float]]:
-    """Slice 4-12s candidate reference windows from a character's clean turns across episodes."""
+    """Slice 4.0-6.5s candidate reference windows from a character's clean turns across episodes."""
     preferred: list[tuple[int, float, float]] = []
     short_fallbacks: list[tuple[int, float, float]] = []
 
@@ -108,9 +108,9 @@ def _candidate_clip_windows(
             continue
 
         cursor = t.start_s
-        while (t.end_s - cursor) > 12.0:
-            preferred.append((t.episode_idx, cursor, cursor + 9.0))
-            cursor += 9.0
+        while (t.end_s - cursor) > 6.5:
+            preferred.append((t.episode_idx, cursor, cursor + 5.5))
+            cursor += 5.5
         rem = t.end_s - cursor
         if rem >= 4.0:
             preferred.append((t.episode_idx, cursor, t.end_s))
@@ -118,7 +118,7 @@ def _candidate_clip_windows(
             short_fallbacks.append((t.episode_idx, cursor, t.end_s))
 
     pool = preferred if preferred else short_fallbacks
-    # Sort longest / cleanest windows first so we evaluate best candidates
+    # Sort longest / cleanest windows first (all capped <= 6.5s) so we evaluate best solo candidates
     pool.sort(key=lambda w: (-(w[2] - w[1]), w[0], w[1]))
     return pool[: max(max_clips * 3, 12)]
 

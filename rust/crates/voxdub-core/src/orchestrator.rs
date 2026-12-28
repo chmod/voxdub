@@ -1466,6 +1466,11 @@ fn max_clip_energy_db(ch: &CharacterVoiceProfile) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
+fn is_main_cast_character(ch: &CharacterVoiceProfile) -> bool {
+    let total_ms: u64 = ch.clips.iter().map(|c| c.duration_ms).sum();
+    max_clip_energy_db(ch) >= -27.0 && ch.clips.len() >= 3 && total_ms >= 15_000
+}
+
 fn is_primary_qualified_character(ch: &CharacterVoiceProfile) -> bool {
     let total_ms: u64 = ch.clips.iter().map(|c| c.duration_ms).sum();
     max_clip_energy_db(ch) >= -27.5 && (ch.clips.len() >= 2 || total_ms >= 5500)
@@ -1483,8 +1488,16 @@ pub fn build_auto_mapping_table_with_centroids(
         .filter(|c| !c.clips.is_empty())
         .collect();
 
-    // Restrict auto-mapping to top prominent recurring characters (excluding 1-clip quiet/whisper
-    // tail fragments like EL_CHAR_127 at -30 dB), falling back cleanly on tiny 1-clip test fixtures.
+    // When >= 4 multi-clip (>= 3 clips, >= 15s) main-cast voices exist across episodes,
+    // restrict auto-mapping strictly to recurring main-cast profiles so 1-clip cameo gags
+    // (like EL_CHAR_24 / EL_CHAR_26) never steal lead roles.
+    let main_cast_pool: Vec<&CharacterVoiceProfile> = non_empty
+        .iter()
+        .copied()
+        .filter(|c| is_main_cast_character(c))
+        .take(10)
+        .collect();
+
     let primary_pool: Vec<&CharacterVoiceProfile> = non_empty
         .iter()
         .copied()
@@ -1493,7 +1506,9 @@ pub fn build_auto_mapping_table_with_centroids(
         .collect();
 
     let has_quiet_tail = non_empty.iter().any(|c| max_clip_energy_db(c) < -27.5);
-    let available_chars: Vec<&CharacterVoiceProfile> = if primary_pool.len() >= 2
+    let available_chars: Vec<&CharacterVoiceProfile> = if main_cast_pool.len() >= 4 {
+        main_cast_pool
+    } else if primary_pool.len() >= 2
         || (!primary_pool.is_empty() && non_empty.len() > primary_pool.len() && has_quiet_tail)
     {
         primary_pool

@@ -1052,6 +1052,63 @@ async fn auto_mapping_filters_quiet_tail_fragments_and_reuses_source_media_acros
     let picked = select_voice_ref_clip(&bank.characters[0], EmotionTag::Whisper).unwrap();
     assert_eq!(picked.clip_id, "c1");
 
+    // When >= 4 multi-clip (>=3 clips, >=15s) main-cast profiles exist, 1-clip 6s cameo voices (e.g. EL_CHAR_24)
+    // must NOT steal lead speaker assignments from the main cast!
+    let mut rich_chars = Vec::new();
+    for i in 1..=4 {
+        rich_chars.push(CharacterVoiceProfile {
+            speaker_id: format!("EL_CHAR_0{i}"),
+            display_name: None,
+            clips: vec![
+                VoiceRefClip {
+                    clip_id: "a".to_string(),
+                    wav_path: format!("/tmp/c{i}_a.wav"),
+                    duration_ms: 6000,
+                    emotion: EmotionTag::Neutral,
+                    energy_db: -22.0,
+                },
+                VoiceRefClip {
+                    clip_id: "b".to_string(),
+                    wav_path: format!("/tmp/c{i}_b.wav"),
+                    duration_ms: 6000,
+                    emotion: EmotionTag::Neutral,
+                    energy_db: -22.0,
+                },
+                VoiceRefClip {
+                    clip_id: "c".to_string(),
+                    wav_path: format!("/tmp/c{i}_c.wav"),
+                    duration_ms: 6000,
+                    emotion: EmotionTag::Neutral,
+                    energy_db: -22.0,
+                },
+            ],
+            embedding_centroid: Some(vec![0.8, 0.6]),
+        });
+    }
+    rich_chars.push(CharacterVoiceProfile {
+        speaker_id: "EL_CHAR_24".to_string(),
+        display_name: None,
+        clips: vec![VoiceRefClip {
+            clip_id: "cameo".to_string(),
+            wav_path: "/tmp/cameo24.wav".to_string(),
+            duration_ms: 5800,
+            emotion: EmotionTag::Excited,
+            energy_db: -22.0,
+        }],
+        embedding_centroid: Some(vec![0.99, 0.14]),
+    });
+    let rich_bank = SpeakerBank {
+        series_id: "s_rich".to_string(),
+        target_lang: "el".to_string(),
+        characters: rich_chars,
+    };
+    let rich_map = build_auto_mapping_table_with_centroids("job_rich", &segs, &src_centroids, &rich_bank);
+    assert_ne!(
+        rich_map.entries[0].target_speaker_id.as_deref(),
+        Some("EL_CHAR_24"),
+        "1-clip 5.8s cameo voice must not outrank 3-clip 18s main-cast profiles"
+    );
+
     // 2. Changing translate_model/bible_model on the SAME source video reuses source Demucs stems & WhisperX transcript!
     let tmp = TempDir::new().unwrap();
     let (src, refs, out1) = build_fixture_files(tmp.path());
