@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "voxdub ML Sidecar API",
-    "description": "Local-only (127.0.0.1) FastAPI ML sidecar for voxdub Phase 1 cartoon localization: stem separation, speaker voice banking, VAD transcription, LLM style-guide/translation, and zero-shot voice cloning synthesis.",
-    "version": "0.1.0"
+    "description": "Local-only (127.0.0.1) FastAPI ML sidecar for voxdub cartoon localization: Demucs stem separation, multi-episode pyannote speaker voice banking, WhisperX word-aligned ASR, batched LLM style-guide/translation, and zero-shot voice cloning synthesis.",
+    "version": "0.2.0"
   },
   "servers": [
     {
@@ -78,7 +78,7 @@
             }
           },
           "503": {
-            "description": "Optional TTS runtime or weights unavailable",
+            "description": "Optional ML/TTS runtime, HF token, or weights unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -166,7 +166,7 @@
             }
           },
           "503": {
-            "description": "Optional TTS runtime or weights unavailable",
+            "description": "Optional ML/TTS runtime, HF token, or weights unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -254,7 +254,7 @@
             }
           },
           "503": {
-            "description": "Optional TTS runtime or weights unavailable",
+            "description": "Optional ML/TTS runtime, HF token, or weights unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -342,7 +342,7 @@
             }
           },
           "503": {
-            "description": "Optional TTS runtime or weights unavailable",
+            "description": "Optional ML/TTS runtime, HF token, or weights unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -430,7 +430,7 @@
             }
           },
           "503": {
-            "description": "Optional TTS runtime or weights unavailable",
+            "description": "Optional ML/TTS runtime, HF token, or weights unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -518,7 +518,7 @@
             }
           },
           "503": {
-            "description": "Optional TTS runtime or weights unavailable",
+            "description": "Optional ML/TTS runtime, HF token, or weights unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -606,7 +606,7 @@
             }
           },
           "503": {
-            "description": "Optional TTS runtime or weights unavailable",
+            "description": "Optional ML/TTS runtime, HF token, or weights unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -645,6 +645,20 @@
             },
             "type": "array",
             "title": "Clips"
+          },
+          "embedding_centroid": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Embedding Centroid"
           }
         },
         "additionalProperties": false,
@@ -685,6 +699,12 @@
             "type": "string",
             "minLength": 1,
             "title": "Output Dir"
+          },
+          "engine": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Engine",
+            "default": "pyannote"
           }
         },
         "additionalProperties": false,
@@ -833,12 +853,49 @@
             ],
             "title": "Loaded Tts"
           },
+          "loaded_stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Loaded Stage"
+          },
           "available_tts": {
             "items": {
               "type": "string"
             },
             "type": "array",
             "title": "Available Tts"
+          },
+          "available_separate_engines": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Available Separate Engines"
+          },
+          "available_diarize_engines": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Available Diarize Engines"
+          },
+          "available_asr_engines": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Available Asr Engines"
+          },
+          "hf_token_configured": {
+            "type": "boolean",
+            "title": "Hf Token Configured",
+            "default": false
           },
           "device": {
             "type": "string",
@@ -930,6 +987,12 @@
             "type": "string",
             "minLength": 1,
             "title": "Output Dir"
+          },
+          "engine": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Engine",
+            "default": "demucs"
           }
         },
         "additionalProperties": false,
@@ -1211,6 +1274,17 @@
             "type": "string",
             "minLength": 1,
             "title": "Vocals Wav Path"
+          },
+          "engine": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Engine",
+            "default": "whisperx"
+          },
+          "diarize": {
+            "type": "boolean",
+            "title": "Diarize",
+            "default": true
           }
         },
         "additionalProperties": false,
@@ -1230,6 +1304,16 @@
             },
             "type": "array",
             "title": "Segments"
+          },
+          "speaker_centroids": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Speaker Centroids"
           }
         },
         "additionalProperties": false,

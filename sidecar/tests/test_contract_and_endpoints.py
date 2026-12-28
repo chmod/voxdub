@@ -902,6 +902,7 @@ def test_fastapi_end_to_end_pipeline_and_contract_validation(tmp_path: Path) -> 
             "job_id": "job_e2e_01",
             "input_wav_path": str(src_raw),
             "output_dir": str(stems_dir),
+            "engine": "dsp_stub",
         },
     )
     assert sep_src.status_code == 200
@@ -916,6 +917,7 @@ def test_fastapi_end_to_end_pipeline_and_contract_validation(tmp_path: Path) -> 
             "job_id": "job_e2e_01",
             "input_wav_path": str(ref_raw),
             "output_dir": str(stems_dir),
+            "engine": "dsp_stub",
         },
     )
     assert sep_ref.status_code == 200
@@ -932,6 +934,7 @@ def test_fastapi_end_to_end_pipeline_and_contract_validation(tmp_path: Path) -> 
             "target_lang": "el",
             "vocals_wav_paths": [ref_vocals_path],
             "output_dir": str(bank_dir),
+            "engine": "vad_stub",
         },
     )
     assert bank_resp.status_code == 200
@@ -947,6 +950,7 @@ def test_fastapi_end_to_end_pipeline_and_contract_validation(tmp_path: Path) -> 
             "job_id": "job_e2e_01",
             "lang": "en",
             "vocals_wav_path": src_vocals_path,
+            "engine": "vad_stub",
         },
     )
     assert trans_resp.status_code == 200

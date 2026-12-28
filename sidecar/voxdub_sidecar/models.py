@@ -61,6 +61,7 @@ class CharacterVoiceProfile(StrictContractModel):
     speaker_id: NonEmptyStr
     display_name: str | None = None
     clips: list[VoiceRefClip]
+    embedding_centroid: list[float] | None = None
 
 
 class SpeakerBank(StrictContractModel):
@@ -145,8 +146,12 @@ class DubJobManifest(StrictContractModel):
     job_id: NonEmptyStr
     source_video_path: NonEmptyStr
     source_video_sha256: NonEmptyStr
-    reference_video_paths: Annotated[list[NonEmptyStr], Field(min_length=1)]
-    reference_video_sha256s: Annotated[list[NonEmptyStr], Field(min_length=1)]
+    reference_video_paths: list[NonEmptyStr] = Field(default_factory=list)
+    reference_video_sha256s: list[NonEmptyStr] = Field(default_factory=list)
+    series_id: str | None = None
+    separate_engine: NonEmptyStr = "demucs"
+    diarize_engine: NonEmptyStr = "pyannote"
+    asr_engine: NonEmptyStr = "whisperx"
     source_lang: LangCode
     target_lang: LangCode
     tts_engine: NonEmptyStr
@@ -190,7 +195,18 @@ class SidecarError(Exception):
 class HealthResponse(StrictContractModel):
     status: Literal["ok"]
     loaded_tts: str | None
+    loaded_stage: str | None = None
     available_tts: list[str]
+    available_separate_engines: list[str] = Field(
+        default_factory=lambda: ["demucs", "dsp_stub"]
+    )
+    available_diarize_engines: list[str] = Field(
+        default_factory=lambda: ["pyannote", "vad_stub"]
+    )
+    available_asr_engines: list[str] = Field(
+        default_factory=lambda: ["whisperx", "vad_stub"]
+    )
+    hf_token_configured: bool = False
     device: str
 
 
@@ -198,6 +214,7 @@ class SeparateRequest(StrictContractModel):
     job_id: NonEmptyStr
     input_wav_path: NonEmptyStr
     output_dir: NonEmptyStr
+    engine: NonEmptyStr = "demucs"
 
 
 class SeparateResponse(StrictContractModel):
@@ -211,16 +228,20 @@ class DiarizeAndBankRequest(StrictContractModel):
     target_lang: LangCode
     vocals_wav_paths: Annotated[list[NonEmptyStr], Field(min_length=1)]
     output_dir: NonEmptyStr
+    engine: NonEmptyStr = "pyannote"
 
 
 class TranscribeRequest(StrictContractModel):
     job_id: NonEmptyStr
     lang: LangCode
     vocals_wav_path: NonEmptyStr
+    engine: NonEmptyStr = "whisperx"
+    diarize: bool = True
 
 
 class TranscribeResponse(StrictContractModel):
     segments: list[TranscriptSegment]
+    speaker_centroids: dict[str, list[float]] = Field(default_factory=dict)
 
 
 class ExtractBibleRequest(StrictContractModel):

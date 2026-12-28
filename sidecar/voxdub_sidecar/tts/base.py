@@ -11,11 +11,14 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import soundfile as sf
 
 from voxdub_sidecar.models import EmotionTag, SidecarError
+
+if TYPE_CHECKING:
+    from voxdub_sidecar.memory import UnifiedMemoryCoordinator
 
 
 @dataclass(frozen=True)
@@ -170,10 +173,23 @@ def run_external_tts_worker(
 class TTSManager:
     """Single-model unified-memory guard ensuring at most one heavy TTS model stays resident."""
 
-    def __init__(self, adapters: dict[str, TTSAdapter]) -> None:
+    def __init__(
+        self,
+        adapters: dict[str, TTSAdapter],
+        coordinator: UnifiedMemoryCoordinator | None = None,
+    ) -> None:
+        from voxdub_sidecar.memory import UnifiedMemoryCoordinator as _Coordinator
+
         self._adapters = dict(adapters)
+        self._coordinator: UnifiedMemoryCoordinator = (
+            coordinator if coordinator is not None else _Coordinator()
+        )
         self._loaded_name: str | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+
+    @property
+    def coordinator(self) -> UnifiedMemoryCoordinator:
+        return self._coordinator
 
     @property
     def available_tts(self) -> list[str]:
@@ -193,14 +209,18 @@ class TTSManager:
 
     def _unload_current_locked(self) -> None:
         if self._loaded_name is not None:
-            current = self._adapters.get(self._loaded_name)
-            self._loaded_name = None
-            if current is not None and current.is_loaded:
-                current.unload()
-            clear_unified_memory_caches()
+            stage_key = f"tts:{self._loaded_name}"
+            if self._coordinator.loaded_stage == stage_key:
+                self._coordinator.unload_all()
+            else:
+                current = self._adapters.get(self._loaded_name)
+                self._loaded_name = None
+                if current is not None and current.is_loaded:
+                    current.unload()
+                clear_unified_memory_caches()
 
     def ensure_loaded(self, tts_engine: str) -> tuple[TTSAdapter, float]:
-        """Ensure `tts_engine` is loaded, unloading any previously loaded engine first."""
+        """Ensure `tts_engine` is loaded, unloading any previously loaded stage first."""
         with self._lock:
             return self._ensure_loaded_locked(tts_engine)
 
@@ -218,17 +238,32 @@ class TTSManager:
                 retriable=False,
             )
 
-        if self._loaded_name == tts_engine and adapter.is_loaded:
+        stage_key = f"tts:{tts_engine}"
+        if (
+            self._loaded_name == tts_engine
+            and adapter.is_loaded
+            and self._coordinator.loaded_stage == stage_key
+        ):
             return adapter, 0.0
 
-        if self._loaded_name is not None and self._loaded_name != tts_engine:
-            self._unload_current_locked()
+        load_elapsed = 0.0
 
-        t0 = time.perf_counter()
-        adapter.load()
-        load_time_s = max(0.0, time.perf_counter() - t0)
-        self._loaded_name = tts_engine
-        return adapter, load_time_s
+        def _load() -> TTSAdapter:
+            nonlocal load_elapsed
+            t0 = time.perf_counter()
+            adapter.load()
+            load_elapsed = max(0.0, time.perf_counter() - t0)
+            self._loaded_name = tts_engine
+            return adapter
+
+        def _unload() -> None:
+            if self._loaded_name == tts_engine:
+                self._loaded_name = None
+            if adapter.is_loaded:
+                adapter.unload()
+
+        loaded_adapter = self._coordinator.acquire(stage_key, _load, _unload)
+        return loaded_adapter, load_elapsed
 
     def synthesize(
         self,

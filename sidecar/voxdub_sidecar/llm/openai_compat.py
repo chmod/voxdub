@@ -21,6 +21,11 @@ from voxdub_sidecar.models import (
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
+_BIBLE_SAMPLE_LIMIT = 120
+_TRANSLATE_BATCH_SIZE = 20
+_TRANSLATE_CONTEXT_LOOKBACK = 3
+_MAX_BATCH_RETRIES = 2
+
 
 def _extract_json_payload(raw_content: str, *, step: str) -> Any:
     text = raw_content.strip()
@@ -52,6 +57,36 @@ def _extract_json_payload(raw_content: str, *, step: str) -> Any:
         ) from exc
 
 
+def _sample_reference_utterances(
+    reference_segments: list[TranscriptSegment],
+    *,
+    limit: int = _BIBLE_SAMPLE_LIMIT,
+) -> list[dict[str, str]]:
+    """Uniformly sample up to `limit` non-empty utterances across the multi-episode timeline."""
+    non_empty = [seg for seg in reference_segments if seg.source_text.strip()]
+    if len(non_empty) > limit:
+        if limit <= 1:
+            selected = [non_empty[0]]
+        else:
+            indices = [
+                round(i * (len(non_empty) - 1) / (limit - 1))
+                for i in range(limit)
+            ]
+            selected = [non_empty[idx] for idx in indices]
+    else:
+        selected = non_empty
+
+    return [
+        {
+            "segment_id": s.segment_id,
+            "speaker_cluster": s.source_speaker_cluster,
+            "emotion": s.emotion.value,
+            "text": s.source_text,
+        }
+        for s in selected
+    ]
+
+
 class OpenAICompatibleLLMAdapter:
     """Routes `/extract-bible` and `/translate` to an OpenAI-compatible `/chat/completions` endpoint."""
 
@@ -60,7 +95,7 @@ class OpenAICompatibleLLMAdapter:
         base_url: str,
         *,
         client: httpx.Client | None = None,
-        timeout_s: float = 90.0,
+        timeout_s: float = 120.0,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._client = client
@@ -134,14 +169,7 @@ class OpenAICompatibleLLMAdapter:
         model: str,
     ) -> SeriesStyleGuide:
         speaker_ids = [c.speaker_id for c in speaker_bank.characters]
-        sample_lines = [
-            {
-                "segment_id": s.segment_id,
-                "emotion": s.emotion.value,
-                "text": s.source_text,
-            }
-            for s in reference_segments[:25]
-        ]
+        sample_lines = _sample_reference_utterances(reference_segments, limit=_BIBLE_SAMPLE_LIMIT)
         system_prompt = (
             "You are a senior cartoon localization director. "
             "Output ONLY a single JSON object matching SeriesStyleGuide with exact keys: "
@@ -180,6 +208,85 @@ class OpenAICompatibleLLMAdapter:
                 retriable=True,
             ) from exc
 
+    def _translate_single_batch(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        style_guide_json: dict[str, Any],
+        preceding_context: list[dict[str, Any]],
+        batch_items: list[dict[str, Any]],
+    ) -> dict[str, str]:
+        expected_ids = [item["segment_id"] for item in batch_items]
+        retry_hint: str | None = None
+        last_error: SidecarError | None = None
+
+        for attempt in range(_MAX_BATCH_RETRIES + 1):
+            payload_obj: dict[str, Any] = {
+                "style_guide": style_guide_json,
+                "preceding_context": preceding_context,
+                "segments": batch_items,
+            }
+            if retry_hint is not None:
+                payload_obj["retry_hint"] = retry_hint
+
+            raw = self._chat_completion(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(payload_obj, ensure_ascii=False)},
+                ],
+                step="translate",
+            )
+            try:
+                parsed = _extract_json_payload(raw, step="translate")
+                items = parsed.get("translations") if isinstance(parsed, dict) else parsed
+                if not isinstance(items, list):
+                    raise SidecarError(
+                        code="LLM_SCHEMA_MISMATCH",
+                        step="translate",
+                        message="Expected JSON object with 'translations' list from LLM.",
+                        status_code=502,
+                        retriable=True,
+                    )
+
+                batch_translations: dict[str, str] = {}
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("segment_id"), str):
+                        txt = item.get("translated_text")
+                        if isinstance(txt, str) and txt.strip():
+                            batch_translations[item["segment_id"]] = txt.strip()
+
+                missing_ids = [sid for sid in expected_ids if sid not in batch_translations]
+                if missing_ids:
+                    raise SidecarError(
+                        code="LLM_MISSING_SEGMENT_TRANSLATION",
+                        step="translate",
+                        message=f"LLM omitted translation for segment_id={missing_ids[0]}",
+                        status_code=502,
+                        retriable=True,
+                    )
+                return batch_translations
+            except SidecarError as exc:
+                if exc.code not in {
+                    "LLM_INVALID_JSON",
+                    "LLM_SCHEMA_MISMATCH",
+                    "LLM_MISSING_SEGMENT_TRANSLATION",
+                }:
+                    raise
+                last_error = exc
+                if attempt < _MAX_BATCH_RETRIES:
+                    retry_hint = (
+                        f"Previous response failed ({exc.code}: {exc.message}). "
+                        f"Return strictly valid JSON containing non-empty translated_text "
+                        f"for every requested segment_id: {', '.join(expected_ids)}."
+                    )
+                    continue
+                raise
+
+        assert last_error is not None
+        raise last_error
+
     def translate_segments(
         self,
         source_lang: str,
@@ -201,7 +308,7 @@ class OpenAICompatibleLLMAdapter:
             return [seg.model_copy(update={"translated_text": None}) for seg in segments]
 
         syllables_per_sec = 13.0 if target_lang.lower() == "el" else 12.0
-        request_items = []
+        request_items: list[dict[str, Any]] = []
         for seg in to_translate:
             entry = mapping_by_cluster.get(seg.source_speaker_cluster)
             max_syllables = max(2, int(round((seg.duration_budget_ms / 1000.0) * syllables_per_sec)))
@@ -221,55 +328,41 @@ class OpenAICompatibleLLMAdapter:
             "Respect character grammatical gender, register notes, glossary terms, and strict isochrony: "
             "each line MUST fit comfortably within its duration_budget_ms and target_syllable_ceiling "
             "when spoken aloud with natural cartoon acting. "
+            "Use 'preceding_context' strictly as read-only continuity context; translate ONLY 'segments'. "
             'Return ONLY JSON in the form: {"translations": [{"segment_id": "...", "translated_text": "..."}]}.'
         )
-        user_prompt = json.dumps(
-            {
-                "style_guide": style_guide.model_dump(mode="json"),
-                "segments": request_items,
-            },
-            ensure_ascii=False,
-        )
-
-        raw = self._chat_completion(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            step="translate",
-        )
-        parsed = _extract_json_payload(raw, step="translate")
-        items = parsed.get("translations") if isinstance(parsed, dict) else parsed
-        if not isinstance(items, list):
-            raise SidecarError(
-                code="LLM_SCHEMA_MISMATCH",
-                step="translate",
-                message="Expected JSON object with 'translations' list from LLM.",
-                status_code=502,
-                retriable=True,
-            )
+        style_guide_json = style_guide.model_dump(mode="json")
 
         translated_by_id: dict[str, str] = {}
-        for item in items:
-            if isinstance(item, dict) and isinstance(item.get("segment_id"), str):
-                txt = item.get("translated_text")
-                if isinstance(txt, str) and txt.strip():
-                    translated_by_id[item["segment_id"]] = txt.strip()
+        recent_context: list[dict[str, Any]] = []
+
+        for start in range(0, len(request_items), _TRANSLATE_BATCH_SIZE):
+            batch_items = request_items[start : start + _TRANSLATE_BATCH_SIZE]
+            preceding_context = list(recent_context[-_TRANSLATE_CONTEXT_LOOKBACK:])
+            batch_map = self._translate_single_batch(
+                model=model,
+                system_prompt=system_prompt,
+                style_guide_json=style_guide_json,
+                preceding_context=preceding_context,
+                batch_items=batch_items,
+            )
+            translated_by_id.update(batch_map)
+            for item in batch_items:
+                sid = item["segment_id"]
+                recent_context.append(
+                    {
+                        "segment_id": sid,
+                        "target_speaker_id": item["target_speaker_id"],
+                        "source_text": item["source_text"],
+                        "translated_text": batch_map[sid],
+                    }
+                )
 
         output: list[TranscriptSegment] = []
         for seg in segments:
             if not should_translate_segment(seg, mapping_by_cluster, has_entries):
                 output.append(seg.model_copy(update={"translated_text": None}))
                 continue
-            if seg.segment_id not in translated_by_id:
-                raise SidecarError(
-                    code="LLM_MISSING_SEGMENT_TRANSLATION",
-                    step="translate",
-                    message=f"LLM omitted translation for segment_id={seg.segment_id}",
-                    status_code=502,
-                    retriable=True,
-                )
             output.append(
                 seg.model_copy(update={"translated_text": translated_by_id[seg.segment_id]})
             )

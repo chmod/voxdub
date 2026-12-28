@@ -1,0 +1,17 @@
+[project]
+name = "voxdub-audio-ml-worker"
+version = "0.1.0"
+description = "Isolated Apple Silicon audio ML worker for Demucs, pyannote.audio, and WhisperX"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "demucs>=4.0.1",
+    "huggingface-hub>=0.24.0,<1.0.0",
+    "numpy>=1.26.0,<2.3.0",
+    "omegaconf>=2.3.0",
+    "pyannote.audio>=3.3.0,<4.0.0",
+    "scikit-learn>=1.4.0",
+    "soundfile>=0.12.1",
+    "torch>=2.5.0,<2.9.0",
+    "torchaudio>=2.5.0,<2.9.0",
+    "whisperx>=3.3.0",
+]

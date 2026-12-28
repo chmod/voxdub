@@ -9,12 +9,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from voxdub_sidecar.asr import WhisperXTranscriber
 from voxdub_sidecar.audio_stubs import (
     diarize_and_bank,
     separate_vocals_and_background,
     transcribe_speech_windows,
 )
+from voxdub_sidecar.diarization import PyAnnoteVoiceBanker
+from voxdub_sidecar.hf_auth import is_hf_token_configured
 from voxdub_sidecar.llm import build_llm_adapter
+from voxdub_sidecar.memory import UnifiedMemoryCoordinator
 from voxdub_sidecar.models import (
     DiarizeAndBankRequest,
     ErrorResponse,
@@ -32,7 +36,13 @@ from voxdub_sidecar.models import (
     TranslateRequest,
     TranslateResponse,
 )
+from voxdub_sidecar.separation import DemucsSeparator
 from voxdub_sidecar.tts import TTSManager, create_default_tts_manager
+from voxdub_sidecar.worker_bridge import AudioMLWorkerBridge
+
+AVAILABLE_SEPARATE_ENGINES = ("demucs", "dsp_stub")
+AVAILABLE_DIARIZE_ENGINES = ("pyannote", "vad_stub")
+AVAILABLE_ASR_ENGINES = ("whisperx", "vad_stub")
 
 _COMMON_ERROR_RESPONSES = {
     400: {"model": ErrorResponse, "description": "Invalid request payload or parameters"},
@@ -40,8 +50,25 @@ _COMMON_ERROR_RESPONSES = {
     422: {"model": ErrorResponse, "description": "Contract validation error"},
     500: {"model": ErrorResponse, "description": "Internal sidecar execution error"},
     502: {"model": ErrorResponse, "description": "Upstream LLM server error"},
-    503: {"model": ErrorResponse, "description": "Optional TTS runtime or weights unavailable"},
+    503: {"model": ErrorResponse, "description": "Optional ML/TTS runtime, HF token, or weights unavailable"},
 }
+
+
+def normalize_engine(raw_engine: str, *, allowed: tuple[str, ...], step: str) -> str:
+    """Normalize hyphenated engine names (e.g. `dsp-stub` -> `dsp_stub`) and reject unknown engines."""
+    normalized = raw_engine.strip().lower().replace("-", "_")
+    if normalized not in allowed:
+        raise SidecarError(
+            code="INVALID_ENGINE",
+            step=step,
+            message=(
+                f"Unknown engine '{raw_engine}' for step '{step}'. "
+                f"Available engines: {', '.join(allowed)}"
+            ),
+            status_code=400,
+            retriable=False,
+        )
+    return normalized
 
 
 def _step_from_request(request: Request) -> str:
@@ -66,21 +93,37 @@ def _error_json_response(
     return JSONResponse(status_code=status_code, content=body.model_dump(mode="json"))
 
 
-def create_app(tts_manager: TTSManager | None = None) -> FastAPI:
+def create_app(
+    tts_manager: TTSManager | None = None,
+    memory_coordinator: UnifiedMemoryCoordinator | None = None,
+    worker_bridge: AudioMLWorkerBridge | None = None,
+) -> FastAPI:
     """Create a configured `voxdub` FastAPI application instance."""
-    manager = tts_manager if tts_manager is not None else create_default_tts_manager()
+    if tts_manager is not None:
+        coordinator = memory_coordinator or tts_manager.coordinator
+        manager = tts_manager
+    else:
+        coordinator = memory_coordinator or UnifiedMemoryCoordinator()
+        manager = create_default_tts_manager(coordinator=coordinator)
+
+    bridge = worker_bridge or AudioMLWorkerBridge()
+    demucs_separator = DemucsSeparator(coordinator=coordinator, worker_bridge=bridge)
+    pyannote_banker = PyAnnoteVoiceBanker(coordinator=coordinator, worker_bridge=bridge)
+    whisperx_transcriber = WhisperXTranscriber(coordinator=coordinator, worker_bridge=bridge)
 
     application = FastAPI(
         title="voxdub ML Sidecar API",
-        version="0.1.0",
+        version="0.2.0",
         description=(
-            "Local-only (127.0.0.1) FastAPI ML sidecar for voxdub Phase 1 cartoon localization: "
-            "stem separation, speaker voice banking, VAD transcription, LLM style-guide/translation, "
-            "and zero-shot voice cloning synthesis."
+            "Local-only (127.0.0.1) FastAPI ML sidecar for voxdub cartoon localization: "
+            "Demucs stem separation, multi-episode pyannote speaker voice banking, WhisperX word-aligned ASR, "
+            "batched LLM style-guide/translation, and zero-shot voice cloning synthesis."
         ),
         servers=[{"url": "http://127.0.0.1:8000", "description": "Local loopback sidecar"}],
     )
     application.state.tts_manager = manager
+    application.state.memory_coordinator = coordinator
+    application.state.worker_bridge = bridge
 
     @application.exception_handler(SidecarError)
     async def _handle_sidecar_error(request: Request, exc: SidecarError) -> JSONResponse:
@@ -141,7 +184,12 @@ def create_app(tts_manager: TTSManager | None = None) -> FastAPI:
         return HealthResponse(
             status="ok",
             loaded_tts=manager.loaded_tts,
+            loaded_stage=coordinator.loaded_stage,
             available_tts=manager.available_tts,
+            available_separate_engines=list(AVAILABLE_SEPARATE_ENGINES),
+            available_diarize_engines=list(AVAILABLE_DIARIZE_ENGINES),
+            available_asr_engines=list(AVAILABLE_ASR_ENGINES),
+            hf_token_configured=is_hf_token_configured(),
             device=manager.device,
         )
 
@@ -151,11 +199,23 @@ def create_app(tts_manager: TTSManager | None = None) -> FastAPI:
         responses=_COMMON_ERROR_RESPONSES,
     )
     def post_separate(req: SeparateRequest) -> SeparateResponse:
-        vocals_path, bg_path = separate_vocals_and_background(
-            input_wav_path=Path(req.input_wav_path),
-            output_dir=Path(req.output_dir),
+        engine = normalize_engine(
+            req.engine,
+            allowed=AVAILABLE_SEPARATE_ENGINES,
             step="separate",
         )
+        if engine == "dsp_stub":
+            vocals_path, bg_path = separate_vocals_and_background(
+                input_wav_path=Path(req.input_wav_path),
+                output_dir=Path(req.output_dir),
+                step="separate",
+            )
+        else:
+            vocals_path, bg_path = demucs_separator.separate(
+                input_wav_path=Path(req.input_wav_path),
+                output_dir=Path(req.output_dir),
+                step="separate",
+            )
         return SeparateResponse(
             vocals_wav_path=str(vocals_path),
             background_wav_path=str(bg_path),
@@ -167,10 +227,24 @@ def create_app(tts_manager: TTSManager | None = None) -> FastAPI:
         responses=_COMMON_ERROR_RESPONSES,
     )
     def post_diarize_and_bank(req: DiarizeAndBankRequest) -> SpeakerBank:
-        return diarize_and_bank(
+        engine = normalize_engine(
+            req.engine,
+            allowed=AVAILABLE_DIARIZE_ENGINES,
+            step="diarize-and-bank",
+        )
+        wav_paths = [Path(p) for p in req.vocals_wav_paths]
+        if engine == "vad_stub":
+            return diarize_and_bank(
+                series_id=req.series_id,
+                target_lang=req.target_lang,
+                vocals_wav_paths=wav_paths,
+                output_dir=Path(req.output_dir),
+                step="diarize-and-bank",
+            )
+        return pyannote_banker.diarize_and_bank(
             series_id=req.series_id,
             target_lang=req.target_lang,
-            vocals_wav_paths=[Path(p) for p in req.vocals_wav_paths],
+            vocals_wav_paths=wav_paths,
             output_dir=Path(req.output_dir),
             step="diarize-and-bank",
         )
@@ -181,12 +255,26 @@ def create_app(tts_manager: TTSManager | None = None) -> FastAPI:
         responses=_COMMON_ERROR_RESPONSES,
     )
     def post_transcribe(req: TranscribeRequest) -> TranscribeResponse:
-        segments = transcribe_speech_windows(
-            lang=req.lang,
-            vocals_wav_path=Path(req.vocals_wav_path),
+        engine = normalize_engine(
+            req.engine,
+            allowed=AVAILABLE_ASR_ENGINES,
             step="transcribe",
         )
-        return TranscribeResponse(segments=segments)
+        if engine == "vad_stub":
+            segments = transcribe_speech_windows(
+                lang=req.lang,
+                vocals_wav_path=Path(req.vocals_wav_path),
+                step="transcribe",
+            )
+            return TranscribeResponse(segments=segments, speaker_centroids={})
+
+        segments, centroids = whisperx_transcriber.transcribe(
+            lang=req.lang,
+            vocals_wav_path=Path(req.vocals_wav_path),
+            diarize=req.diarize,
+            step="transcribe",
+        )
+        return TranscribeResponse(segments=segments, speaker_centroids=centroids)
 
     @application.post(
         "/extract-bible",
@@ -194,6 +282,8 @@ def create_app(tts_manager: TTSManager | None = None) -> FastAPI:
         responses=_COMMON_ERROR_RESPONSES,
     )
     def post_extract_bible(req: ExtractBibleRequest) -> SeriesStyleGuide:
+        if req.llm_config.backend == "openai-compat":
+            coordinator.unload_all()
         adapter = build_llm_adapter(req.llm_config)
         return adapter.extract_style_guide(
             series_id=req.series_id,
@@ -210,6 +300,8 @@ def create_app(tts_manager: TTSManager | None = None) -> FastAPI:
         responses=_COMMON_ERROR_RESPONSES,
     )
     def post_translate(req: TranslateRequest) -> TranslateResponse:
+        if req.llm_config.backend == "openai-compat":
+            coordinator.unload_all()
         adapter = build_llm_adapter(req.llm_config)
         translated = adapter.translate_segments(
             source_lang=req.source_lang,

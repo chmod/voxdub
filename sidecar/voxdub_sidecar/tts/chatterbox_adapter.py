@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import os
 import time
 from pathlib import Path
@@ -25,6 +26,12 @@ CHATTERBOX_EMOTION_PARAMS: dict[EmotionTag, dict[str, float]] = {
     EmotionTag.ANGRY: {"exaggeration": 0.85, "cfg_weight": 0.55},
     EmotionTag.WHISPER: {"exaggeration": 0.25, "cfg_weight": 0.65},
 }
+
+
+def estimate_multilingual_max_tokens(text: str) -> int:
+    """Compute character/word-aware speech token ceiling so polysyllabic Greek lines reach EOS naturally."""
+    stripped = text.strip()
+    return min(900, max(160, len(stripped) * 4, len(stripped.split()) * 28))
 
 
 class ChatterboxMultilingualAdapter:
@@ -198,8 +205,20 @@ class ChatterboxMultilingualAdapter:
             else:
                 gen_kwargs["audio_prompt_path"] = ref_str
 
+            token_budget = estimate_multilingual_max_tokens(text)
             if self._backend == "mlx":
                 gen_kwargs["show_progress"] = False
+                gen_kwargs["max_new_tokens"] = token_budget
+            else:
+                try:
+                    sig = inspect.signature(self._model.generate)
+                    if "max_new_tokens" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        gen_kwargs["max_new_tokens"] = token_budget
+                except (TypeError, ValueError):
+                    pass
 
             wav_obj = self._model.generate(text, **gen_kwargs)
             if hasattr(wav_obj, "detach"):

@@ -22,7 +22,15 @@ from voxdub_sidecar.tts.zonos_moss_adapter import (
 )
 
 
-def create_default_tts_manager() -> TTSManager:
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from voxdub_sidecar.memory import UnifiedMemoryCoordinator
+
+
+def create_default_tts_manager(
+    coordinator: UnifiedMemoryCoordinator | None = None,
+) -> TTSManager:
     """Create the canonical `TTSManager` with `['mock', 'chatterbox', 'zonos', 'moss_tts']`."""
     return TTSManager(
         adapters={
@@ -30,7 +38,8 @@ def create_default_tts_manager() -> TTSManager:
             "chatterbox": ChatterboxMultilingualAdapter(),
             "zonos": ZonosAdapter(),
             "moss_tts": MossTTSAdapter(),
-        }
+        },
+        coordinator=coordinator,
     )
 
 
