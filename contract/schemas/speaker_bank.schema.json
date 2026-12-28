@@ -90,6 +90,15 @@
           "items": {
             "$ref": "#/$defs/VoiceRefClip"
           }
+        },
+        "embedding_centroid": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "number"
+          }
         }
       }
     }
