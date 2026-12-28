@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from typing import Any
 
 import httpx
@@ -22,6 +23,7 @@ from voxdub_sidecar.models import (
 _FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 _BIBLE_SAMPLE_LIMIT = 120
+_BIBLE_MAX_SPEAKERS = 16
 _TRANSLATE_BATCH_SIZE = 20
 _TRANSLATE_CONTEXT_LOOKBACK = 3
 _MAX_BATCH_RETRIES = 2
@@ -95,7 +97,7 @@ class OpenAICompatibleLLMAdapter:
         base_url: str,
         *,
         client: httpx.Client | None = None,
-        timeout_s: float = 120.0,
+        timeout_s: float = 600.0,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._client = client
@@ -168,8 +170,13 @@ class OpenAICompatibleLLMAdapter:
         speaker_bank: SpeakerBank,
         model: str,
     ) -> SeriesStyleGuide:
-        speaker_ids = [c.speaker_id for c in speaker_bank.characters]
+        speaker_ids = [c.speaker_id for c in speaker_bank.characters][:_BIBLE_MAX_SPEAKERS]
         sample_lines = _sample_reference_utterances(reference_segments, limit=_BIBLE_SAMPLE_LIMIT)
+        print(
+            f"[llm] Extracting SeriesStyleGuide via {model} ({len(speaker_ids)} primary voice profile(s), {len(sample_lines)} sample utterance(s))...",
+            file=sys.stderr,
+            flush=True,
+        )
         system_prompt = (
             "You are a senior cartoon localization director. "
             "Output ONLY a single JSON object matching SeriesStyleGuide with exact keys: "
@@ -177,36 +184,60 @@ class OpenAICompatibleLLMAdapter:
             "grammatical_gender, register_notes, catchphrases), glossary (each with source_term, "
             "target_term, notes), and general_tone_notes. No extra keys or prose."
         )
-        user_prompt = json.dumps(
-            {
-                "series_id": series_id,
-                "source_lang": source_lang,
-                "target_lang": target_lang,
-                "target_speaker_ids": speaker_ids,
-                "reference_utterances": sample_lines,
-            },
-            ensure_ascii=False,
-        )
+        base_payload = {
+            "series_id": series_id,
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+            "target_speaker_ids": speaker_ids,
+            "reference_utterances": sample_lines,
+        }
 
-        raw = self._chat_completion(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            step="extract-bible",
-        )
-        parsed = _extract_json_payload(raw, step="extract-bible")
-        try:
-            return SeriesStyleGuide.model_validate(parsed)
-        except ValidationError as exc:
-            raise SidecarError(
-                code="LLM_SCHEMA_MISMATCH",
+        last_err: SidecarError | None = None
+        retry_note: str | None = None
+        for attempt in range(_MAX_BATCH_RETRIES + 1):
+            payload_obj = dict(base_payload)
+            if retry_note:
+                payload_obj["retry_instruction"] = retry_note
+            raw = self._chat_completion(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(payload_obj, ensure_ascii=False)},
+                ],
                 step="extract-bible",
-                message=f"LLM SeriesStyleGuide JSON failed schema validation: {exc}",
-                status_code=502,
-                retriable=True,
-            ) from exc
+            )
+            try:
+                parsed = _extract_json_payload(raw, step="extract-bible")
+                if isinstance(parsed, dict):
+                    parsed.setdefault("series_id", series_id)
+                    parsed.setdefault("source_lang", source_lang)
+                    parsed.setdefault("target_lang", target_lang)
+                    parsed.setdefault("glossary", [])
+                    parsed.setdefault("general_tone_notes", "")
+                return SeriesStyleGuide.model_validate(parsed)
+            except ValidationError as exc:
+                last_err = SidecarError(
+                    code="LLM_SCHEMA_MISMATCH",
+                    step="extract-bible",
+                    message=f"LLM SeriesStyleGuide JSON failed schema validation: {exc}",
+                    status_code=502,
+                    retriable=True,
+                )
+            except SidecarError as exc:
+                if exc.code != "LLM_INVALID_JSON":
+                    raise
+                last_err = exc
+
+            if attempt < _MAX_BATCH_RETRIES and last_err is not None:
+                retry_note = (
+                    f"Previous output failed validation ({last_err.code}). "
+                    "Return ONLY a valid SeriesStyleGuide JSON object with non-empty canonical_name strings."
+                )
+                continue
+            break
+
+        assert last_err is not None
+        raise last_err
 
     def _translate_single_batch(
         self,
@@ -336,8 +367,14 @@ class OpenAICompatibleLLMAdapter:
         translated_by_id: dict[str, str] = {}
         recent_context: list[dict[str, Any]] = []
 
-        for start in range(0, len(request_items), _TRANSLATE_BATCH_SIZE):
+        total_batches = (len(request_items) + _TRANSLATE_BATCH_SIZE - 1) // _TRANSLATE_BATCH_SIZE
+        for b_idx, start in enumerate(range(0, len(request_items), _TRANSLATE_BATCH_SIZE), start=1):
             batch_items = request_items[start : start + _TRANSLATE_BATCH_SIZE]
+            print(
+                f"[llm] Translating dialogue batch {b_idx}/{total_batches} ({len(batch_items)} line(s) via {model})...",
+                file=sys.stderr,
+                flush=True,
+            )
             preceding_context = list(recent_context[-_TRANSLATE_CONTEXT_LOOKBACK:])
             batch_map = self._translate_single_batch(
                 model=model,

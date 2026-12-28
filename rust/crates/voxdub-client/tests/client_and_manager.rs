@@ -407,3 +407,11 @@ HTTPServer(("127.0.0.1", {port}), H).serve_forever()
     // After shutdown, port is closed and health fails
     assert!(manager.client().health().await.is_err());
 }
+
+#[test]
+fn default_sidecar_timeout_supports_feature_length_ml_stages() {
+    assert!(
+        voxdub_client::DEFAULT_SIDECAR_REQUEST_TIMEOUT >= Duration::from_secs(14_400),
+        "default sidecar HTTP timeout must be >= 4 hours for feature-length WhisperX/Demucs/LLM jobs"
+    );
+}

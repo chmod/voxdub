@@ -57,9 +57,17 @@ pub struct HttpSidecarClient {
     http: reqwest::Client,
 }
 
+pub const DEFAULT_SIDECAR_REQUEST_TIMEOUT: Duration = Duration::from_secs(14_400);
+
 impl HttpSidecarClient {
     pub fn new(base_url: &str) -> Result<Self> {
-        Self::with_timeout(base_url, Duration::from_secs(600))
+        let timeout = std::env::var("VOXDUB_HTTP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_SIDECAR_REQUEST_TIMEOUT);
+        Self::with_timeout(base_url, timeout)
     }
 
     pub fn with_timeout(base_url: &str, timeout: Duration) -> Result<Self> {

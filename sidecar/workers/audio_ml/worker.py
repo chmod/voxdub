@@ -327,7 +327,24 @@ class _WorkerRuntime:
         hf_token = payload.get("hf_token")
 
         audio_16k = _load_mono_resampled(wav_path, 16000)
-        result = self.model.transcribe(audio_16k, batch_size=8, language=lang)
+        dur_min = len(audio_16k) / 16000.0 / 60.0
+        print(
+            f"[audio_ml] WhisperX ({whisper_model}) transcribing {wav_path.name} ({dur_min:.1f} min, lang={lang})...",
+            file=sys.stderr,
+            flush=True,
+        )
+        result = self.model.transcribe(
+            audio_16k,
+            batch_size=8,
+            language=lang,
+            print_progress=True,
+        )
+        raw_seg_count = len(result.get("segments") or [])
+        print(
+            f"[audio_ml] WhisperX ASR emitted {raw_seg_count} raw segment(s); aligning word timestamps...",
+            file=sys.stderr,
+            flush=True,
+        )
 
         # Forced word-level alignment via Wav2Vec2 (graceful fallback if unavailable for `lang`)
         if result.get("segments"):
@@ -356,6 +373,11 @@ class _WorkerRuntime:
 
         speaker_embeddings: dict[str, list[float]] = {}
         if diarize and hf_token:
+            print(
+                f"[audio_ml] Running pyannote speaker diarization on {wav_path.name}...",
+                file=sys.stderr,
+                flush=True,
+            )
             # Free WhisperX CTranslate2 model before loading pyannote on MPS so peak RAM stays <= 1 heavy model
             self.model = None
             _flush_memory()

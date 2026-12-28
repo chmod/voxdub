@@ -1023,3 +1023,58 @@ def test_extract_bible_and_translate_unload_active_stage_before_openai_compat_ca
     assert coordinator.loaded_stage is None
 
 
+def test_audio_ml_worker_bridge_drains_large_stderr_without_pipe_deadlock(
+    tmp_path: Path,
+) -> None:
+    import sys
+    import threading
+    from voxdub_sidecar.worker_bridge import AudioMLWorkerBridge
+
+    chatty_worker = tmp_path / "chatty_worker.py"
+    chatty_worker.write_text(
+        "import json, sys\n"
+        "_out = sys.stdout\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req['op'] == 'chatty':\n"
+        "        for i in range(4096):\n"
+        "            sys.stderr.write(f'[whisperx progress {i:04d}] ' + ('#' * 48) + '\\n')\n"
+        "        sys.stderr.flush()\n"
+        "        _out.write('__VOXDUB_RPC__:' + json.dumps({'ok': True, 'result': {'done': True}}) + '\\n')\n"
+        "        _out.flush()\n"
+        "    elif req['op'] == 'crash':\n"
+        "        sys.stderr.write('FATAL_TAIL_DIAGNOSTIC_MARKER\\n')\n"
+        "        sys.stderr.flush()\n"
+        "        sys.exit(2)\n",
+        encoding="utf-8",
+    )
+
+    bridge = AudioMLWorkerBridge(
+        worker_python=Path(sys.executable),
+        worker_script=chatty_worker,
+    )
+    result_box: dict[str, object] = {}
+
+    def _call() -> None:
+        try:
+            result_box["res"] = bridge.request("chatty", {}, step="transcribe")
+        except Exception as exc:
+            result_box["err"] = exc
+
+    t = threading.Thread(target=_call, daemon=True)
+    t.start()
+    t.join(timeout=3.0)
+    if t.is_alive():
+        bridge.shutdown()
+        pytest.fail("AudioMLWorkerBridge deadlocked when worker wrote >64KB to stderr")
+
+    assert "err" not in result_box, f"unexpected error: {result_box.get('err')}"
+    assert result_box.get("res") == {"done": True}
+
+    with pytest.raises(SidecarError) as exc_info:
+        bridge.request("crash", {}, step="transcribe")
+    assert "FATAL_TAIL_DIAGNOSTIC_MARKER" in exc_info.value.message
+    bridge.shutdown()
+
+
+
