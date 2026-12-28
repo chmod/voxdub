@@ -61,7 +61,7 @@ export HF_TOKEN="hf_your_token_here"
 ```
 
 ### 3. Local LLM Server (Ollama)
-By default, Phase 2 routes `/extract-bible` and `/translate` to local **Ollama** (`http://127.0.0.1:11434/v1`) using `qwen2.5:14b` (or override `--bible-model` / `--translate-model` with Greek/translation specialists such as `ilsp/llama-krikri-8b-instruct` or `utter-project/eurollm-9b-instruct`).
+By default, `voxdub` routes `/extract-bible` and `/translate` to local **Ollama** (`http://127.0.0.1:11434/v1`) using Greece's native Greek LLM **`ilsp/llama-krikri-8b-instruct`** (`ollama pull ilsp/llama-krikri-8b-instruct`), or override `--bible-model` / `--translate-model` for other target languages.
 
 ---
 
