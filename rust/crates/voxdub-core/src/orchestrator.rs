@@ -504,6 +504,7 @@ impl<'a> DubOrchestrator<'a> {
                 .execute_step(
                     step,
                     &job_id,
+                    &source_sha,
                     &series_id,
                     cached_profile.as_ref(),
                     &job_dir,
@@ -610,6 +611,7 @@ impl<'a> DubOrchestrator<'a> {
         &self,
         step: DagStep,
         job_id: &str,
+        source_sha: &str,
         series_id: &str,
         cached_profile: Option<&SeriesProfile>,
         job_dir: &Path,
@@ -634,17 +636,32 @@ impl<'a> DubOrchestrator<'a> {
                 };
                 let mut artifacts = Vec::with_capacity(total_videos);
                 let src_wav = job_dir.join("source_raw.wav");
-                self.emit_progress(
-                    step,
-                    ProgressPhase::Detail,
-                    format!(
-                        "Demuxing source video (1/{total_videos}): {}",
-                        req.source_video_path.display()
-                    ),
-                );
-                self.media
-                    .demux_to_wav(&req.source_video_path, &src_wav)
-                    .await?;
+                if let Some(cached_src_wav) = self
+                    .find_cached_source_demux_wav(job_id, source_sha)
+                    .await?
+                {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Reusing cached source demux WAV from {}",
+                            cached_src_wav.display()
+                        ),
+                    );
+                    link_or_copy_file(&cached_src_wav, &src_wav)?;
+                } else {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Demuxing source video (1/{total_videos}): {}",
+                            req.source_video_path.display()
+                        ),
+                    );
+                    self.media
+                        .demux_to_wav(&req.source_video_path, &src_wav)
+                        .await?;
+                }
                 artifacts.push(src_wav.to_string_lossy().into_owned());
 
                 if !reuse_profile {
@@ -674,20 +691,43 @@ impl<'a> DubOrchestrator<'a> {
                 };
                 let src_raw = job_dir.join("source_raw.wav");
                 let src_stems_dir = job_dir.join("stems/source");
-                self.emit_progress(
-                    step,
-                    ProgressPhase::Detail,
-                    format!("Separating vocals & background on source track (1/{total_tracks})..."),
-                );
-                let src_sep = self
-                    .sidecar
-                    .separate(&SeparateRequest {
-                        job_id: job_id.to_string(),
-                        input_wav_path: src_raw.to_string_lossy().into_owned(),
-                        output_dir: src_stems_dir.to_string_lossy().into_owned(),
-                        engine: req.separate_engine.clone(),
-                    })
-                    .await?;
+                let src_sep = if let Some((cached_voc, cached_bg)) = self
+                    .find_cached_source_stems(job_id, source_sha, &req.separate_engine)
+                    .await?
+                {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Reusing cached {} stems for source video...",
+                            req.separate_engine
+                        ),
+                    );
+                    let dst_voc = src_stems_dir.join("source_raw_vocals.wav");
+                    let dst_bg = src_stems_dir.join("source_raw_background.wav");
+                    link_or_copy_file(&cached_voc, &dst_voc)?;
+                    link_or_copy_file(&cached_bg, &dst_bg)?;
+                    crate::traits::SeparateResponse {
+                        vocals_wav_path: dst_voc.to_string_lossy().into_owned(),
+                        background_wav_path: dst_bg.to_string_lossy().into_owned(),
+                    }
+                } else {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Separating vocals & background on source track (1/{total_tracks})..."
+                        ),
+                    );
+                    self.sidecar
+                        .separate(&SeparateRequest {
+                            job_id: job_id.to_string(),
+                            input_wav_path: src_raw.to_string_lossy().into_owned(),
+                            output_dir: src_stems_dir.to_string_lossy().into_owned(),
+                            engine: req.separate_engine.clone(),
+                        })
+                        .await?
+                };
 
                 let mut ref_vocals = Vec::new();
                 if !reuse_profile {
@@ -783,16 +823,37 @@ impl<'a> DubOrchestrator<'a> {
                     read_json_file(&job_dir.join("separated_stems.json"))?;
                 let bank: SpeakerBank = read_json_file(&job_dir.join("speaker_bank.json"))?;
 
-                let src_tx = self
-                    .sidecar
-                    .transcribe(&TranscribeRequest {
-                        job_id: job_id.to_string(),
-                        lang: req.source_lang.clone(),
-                        vocals_wav_path: stems.source_vocals_wav_path,
-                        engine: req.asr_engine.clone(),
-                        diarize: true,
-                    })
-                    .await?;
+                let src_tx = if let Some(cached_tx) = self
+                    .find_cached_source_transcript(
+                        job_id,
+                        source_sha,
+                        &req.source_lang,
+                        &req.separate_engine,
+                        &req.asr_engine,
+                    )
+                    .await?
+                {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Reusing cached {} source transcript ({} segment(s))...",
+                            req.asr_engine,
+                            cached_tx.segments.len()
+                        ),
+                    );
+                    cached_tx
+                } else {
+                    self.sidecar
+                        .transcribe(&TranscribeRequest {
+                            job_id: job_id.to_string(),
+                            lang: req.source_lang.clone(),
+                            vocals_wav_path: stems.source_vocals_wav_path,
+                            engine: req.asr_engine.clone(),
+                            diarize: true,
+                        })
+                        .await?
+                };
 
                 let mut mapping = build_auto_mapping_table_with_centroids(
                     job_id,
@@ -1097,6 +1158,158 @@ impl<'a> DubOrchestrator<'a> {
             )),
         }
     }
+
+    async fn find_cached_source_demux_wav(
+        &self,
+        current_job_id: &str,
+        source_sha: &str,
+    ) -> Result<Option<PathBuf>> {
+        for other_id in self.store.list_job_ids().await? {
+            if other_id == current_job_id {
+                continue;
+            }
+            let Some(m) = self.store.get_job_manifest(&other_id).await? else {
+                continue;
+            };
+            if m.source_video_sha256 != source_sha {
+                continue;
+            }
+            if let Some(rec) = self.store.get_step(&other_id, DagStep::Demuxed).await?
+                && rec.status == StepStatus::Completed
+            {
+                let cand = self.store.job_dir(&other_id).join("source_raw.wav");
+                if cand.is_file() {
+                    return Ok(Some(cand));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn find_cached_source_stems(
+        &self,
+        current_job_id: &str,
+        source_sha: &str,
+        separate_engine: &str,
+    ) -> Result<Option<(PathBuf, PathBuf)>> {
+        for other_id in self.store.list_job_ids().await? {
+            if other_id == current_job_id {
+                continue;
+            }
+            let Some(m) = self.store.get_job_manifest(&other_id).await? else {
+                continue;
+            };
+            if m.source_video_sha256 != source_sha
+                || m.separate_engine.as_deref() != Some(separate_engine)
+            {
+                continue;
+            }
+            if let Some(rec) = self.store.get_step(&other_id, DagStep::Separated).await?
+                && rec.status == StepStatus::Completed
+            {
+                let idx_path = self.store.job_dir(&other_id).join("separated_stems.json");
+                if idx_path.is_file()
+                    && let Ok(stems) = read_json_file::<SeparatedStemsIndex>(&idx_path)
+                {
+                    let voc = PathBuf::from(stems.source_vocals_wav_path);
+                    let bg = PathBuf::from(stems.source_background_wav_path);
+                    if voc.is_file() && bg.is_file() {
+                        return Ok(Some((voc, bg)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn find_cached_source_transcript(
+        &self,
+        current_job_id: &str,
+        source_sha: &str,
+        source_lang: &str,
+        separate_engine: &str,
+        asr_engine: &str,
+    ) -> Result<Option<crate::traits::TranscribeResponse>> {
+        for other_id in self.store.list_job_ids().await? {
+            if other_id == current_job_id {
+                continue;
+            }
+            let Some(m) = self.store.get_job_manifest(&other_id).await? else {
+                continue;
+            };
+            if m.source_video_sha256 != source_sha
+                || m.source_lang != source_lang
+                || m.separate_engine.as_deref() != Some(separate_engine)
+                || m.asr_engine.as_deref() != Some(asr_engine)
+            {
+                continue;
+            }
+            if let Some(rec) = self.store.get_step(&other_id, DagStep::Transcribed).await?
+                && rec.status == StepStatus::Completed
+            {
+                let odir = self.store.job_dir(&other_id);
+                let seg_p = odir.join("source_segments.json");
+                let cen_p = odir.join("source_centroids.json");
+                if seg_p.is_file()
+                    && let Ok(mut segments) = read_json_file::<Vec<TranscriptSegment>>(&seg_p)
+                {
+                    // Clean up legacy pre-calibration crest-factor over-tagging where >55% of segments were marked Excited
+                    let excited_n = segments
+                        .iter()
+                        .filter(|s| s.emotion == EmotionTag::Excited)
+                        .count();
+                    if segments.len() >= 10 && excited_n * 100 / segments.len() > 55 {
+                        for seg in &mut segments {
+                            if seg.emotion == EmotionTag::Excited && !seg.source_text.ends_with('!')
+                            {
+                                seg.emotion = EmotionTag::Neutral;
+                            }
+                            seg.translated_text = None;
+                            seg.synthesized_wav_path = None;
+                        }
+                    } else {
+                        for seg in &mut segments {
+                            seg.translated_text = None;
+                            seg.synthesized_wav_path = None;
+                        }
+                    }
+                    let speaker_centroids = if cen_p.is_file() {
+                        read_json_file(&cen_p).unwrap_or_default()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    return Ok(Some(crate::traits::TranscribeResponse {
+                        segments,
+                        speaker_centroids,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn link_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| VoxdubError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|source| VoxdubError::Io {
+            path: dst.to_path_buf(),
+            source,
+        })
 }
 
 fn overlay_mapping_overrides(mut base: MappingTable, overrides: &MappingTable) -> MappingTable {
@@ -1199,17 +1412,47 @@ pub fn rank_source_clusters_by_duration(
     ranked
 }
 
+fn max_clip_energy_db(ch: &CharacterVoiceProfile) -> f64 {
+    ch.clips
+        .iter()
+        .map(|c| c.energy_db)
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+fn is_primary_qualified_character(ch: &CharacterVoiceProfile) -> bool {
+    let total_ms: u64 = ch.clips.iter().map(|c| c.duration_ms).sum();
+    max_clip_energy_db(ch) >= -27.5 && (ch.clips.len() >= 2 || total_ms >= 5500)
+}
+
 pub fn build_auto_mapping_table_with_centroids(
     job_id: &str,
     source_segments: &[TranscriptSegment],
     source_centroids: &BTreeMap<String, Vec<f32>>,
     speaker_bank: &SpeakerBank,
 ) -> MappingTable {
-    let available_chars: Vec<&CharacterVoiceProfile> = speaker_bank
+    let non_empty: Vec<&CharacterVoiceProfile> = speaker_bank
         .characters
         .iter()
         .filter(|c| !c.clips.is_empty())
         .collect();
+
+    // Restrict auto-mapping to top prominent recurring characters (excluding 1-clip quiet/whisper
+    // tail fragments like EL_CHAR_127 at -30 dB), falling back cleanly on tiny 1-clip test fixtures.
+    let primary_pool: Vec<&CharacterVoiceProfile> = non_empty
+        .iter()
+        .copied()
+        .filter(|c| is_primary_qualified_character(c))
+        .take(12)
+        .collect();
+
+    let has_quiet_tail = non_empty.iter().any(|c| max_clip_energy_db(c) < -27.5);
+    let available_chars: Vec<&CharacterVoiceProfile> = if primary_pool.len() >= 2
+        || (!primary_pool.is_empty() && non_empty.len() > primary_pool.len() && has_quiet_tail)
+    {
+        primary_pool
+    } else {
+        non_empty
+    };
 
     let ranked_clusters = rank_source_clusters_by_duration(source_segments);
     if available_chars.is_empty() {
@@ -1349,6 +1592,25 @@ pub fn select_voice_ref_clip(
     profile: &CharacterVoiceProfile,
     desired_emotion: EmotionTag,
 ) -> Option<&VoiceRefClip> {
+    // Prefer clean, well-projected clips (>= -26.5 dB, >= 2.5 s) so zero-shot TTS never clones
+    // a faint -30 dB whisper/breath fragment; let TTS emotion parameters control whisper/intensity.
+    let audible_clean: Vec<&VoiceRefClip> = profile
+        .clips
+        .iter()
+        .filter(|c| c.energy_db >= -26.5 && c.duration_ms >= 2500)
+        .collect();
+    if !audible_clean.is_empty() {
+        if let Some(matched) = highest_energy(
+            audible_clean
+                .iter()
+                .copied()
+                .filter(|c| c.emotion == desired_emotion),
+        ) {
+            return Some(matched);
+        }
+        return highest_energy(audible_clean.iter().copied());
+    }
+
     if let Some(matched) =
         highest_energy(profile.clips.iter().filter(|c| c.emotion == desired_emotion))
     {

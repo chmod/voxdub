@@ -215,11 +215,11 @@ struct DubRunArgs {
     llm_base_url: String,
 
     /// Model identifier for series style guide extraction
-    #[arg(long, default_value = "qwen2.5:14b")]
+    #[arg(long, default_value = "ilsp/llama-krikri-8b-instruct")]
     bible_model: String,
 
     /// Model identifier for duration-constrained translation
-    #[arg(long, default_value = "qwen2.5:14b")]
+    #[arg(long, default_value = "ilsp/llama-krikri-8b-instruct")]
     translate_model: String,
 
     /// Pause interactively after transcription to review/override speaker mappings
@@ -282,7 +282,7 @@ struct ProfileBuildArgs {
     llm_base_url: String,
 
     /// Model identifier for series style guide extraction
-    #[arg(long, default_value = "qwen2.5:14b")]
+    #[arg(long, default_value = "ilsp/llama-krikri-8b-instruct")]
     bible_model: String,
 
     /// Local data directory for SQLite ledger and profiles/

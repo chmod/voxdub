@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import inspect
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 
 from voxdub_sidecar.audio_stubs import atomic_write_wav
 from voxdub_sidecar.models import EmotionTag, SidecarError
@@ -21,11 +24,61 @@ from voxdub_sidecar.tts.base import (
 )
 
 CHATTERBOX_EMOTION_PARAMS: dict[EmotionTag, dict[str, float]] = {
-    EmotionTag.NEUTRAL: {"exaggeration": 0.45, "cfg_weight": 0.50},
-    EmotionTag.EXCITED: {"exaggeration": 0.80, "cfg_weight": 0.38},
-    EmotionTag.ANGRY: {"exaggeration": 0.85, "cfg_weight": 0.55},
-    EmotionTag.WHISPER: {"exaggeration": 0.25, "cfg_weight": 0.65},
+    EmotionTag.NEUTRAL: {"exaggeration": 0.35, "cfg_weight": 0.55},
+    EmotionTag.EXCITED: {"exaggeration": 0.55, "cfg_weight": 0.50},
+    EmotionTag.ANGRY: {"exaggeration": 0.60, "cfg_weight": 0.55},
+    EmotionTag.WHISPER: {"exaggeration": 0.25, "cfg_weight": 0.60},
 }
+
+
+def normalize_speech_audio(
+    samples: np.ndarray,
+    *,
+    sample_rate: int = 24000,
+    target_rms_db: float = -18.0,
+    peak_limit_db: float = -1.5,
+    trim_silence: bool = True,
+) -> np.ndarray:
+    """Trim dead leading/trailing silence and RMS-normalize speech to `-18 dBFS` with soft peak limiting."""
+    arr = np.squeeze(np.asarray(samples, dtype=np.float32))
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=-1).astype(np.float32)
+    if arr.size == 0:
+        return arr
+
+    if trim_silence and arr.size > int(0.12 * sample_rate):
+        win = max(64, int(0.02 * sample_rate))
+        sq = np.square(arr, dtype=np.float64)
+        csum = np.empty(len(arr) + 1, dtype=np.float64)
+        csum[0] = 0.0
+        np.cumsum(sq, out=csum[1:])
+        starts = np.arange(0, len(arr), win // 2)
+        ends = np.minimum(starts + win, len(arr))
+        frame_rms = np.sqrt(np.maximum(0.0, (csum[ends] - csum[starts]) / np.maximum(1, ends - starts)))
+        peak_rms = float(np.max(frame_rms)) if frame_rms.size else 0.0
+        gate = max(10.0 ** (-46.0 / 20.0), peak_rms * 0.05)
+        active_idx = np.flatnonzero(frame_rms >= gate)
+        if active_idx.size > 0:
+            margin = int(0.035 * sample_rate)
+            s_pos = max(0, int(starts[active_idx[0]]) - margin)
+            e_pos = min(len(arr), int(ends[active_idx[-1]]) + margin)
+            if e_pos > s_pos:
+                arr = arr[s_pos:e_pos]
+
+    rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
+    if rms < 1e-6:
+        return arr
+
+    target_rms = float(10.0 ** (target_rms_db / 20.0))
+    gain = min(float(10.0 ** (22.0 / 20.0)), target_rms / rms)
+    scaled = arr * gain
+
+    peak_limit = float(10.0 ** (peak_limit_db / 20.0))
+    max_abs = float(np.max(np.abs(scaled)))
+    if max_abs > peak_limit:
+        scaled = (peak_limit * np.tanh(scaled / peak_limit)).astype(np.float32)
+
+    return np.clip(scaled, -peak_limit, peak_limit).astype(np.float32)
 
 
 def estimate_multilingual_max_tokens(text: str) -> int:
@@ -45,6 +98,37 @@ class ChatterboxMultilingualAdapter:
         self._model: Any = None
         self._worker_cmd: str | None = None
         self._active_ref_wav: str | None = None
+        self._norm_ref_cache: dict[str, Path] = {}
+        self._norm_ref_dir: tempfile.TemporaryDirectory[str] | None = None
+
+    def _get_normalized_ref_path(self, ref_wav_path: Path) -> str:
+        raw_key = str(ref_wav_path.resolve()) if ref_wav_path.exists() else str(ref_wav_path)
+        cached = self._norm_ref_cache.get(raw_key)
+        if cached is not None and cached.is_file():
+            return str(cached)
+        if not ref_wav_path.is_file():
+            return str(ref_wav_path)
+        try:
+            data, sr = sf.read(str(ref_wav_path), dtype="float32", always_2d=True)
+            mono = np.mean(data, axis=1).astype(np.float32)
+            if mono.size == 0 or float(np.max(np.abs(mono))) < 1e-6:
+                return str(ref_wav_path)
+            normed = normalize_speech_audio(
+                mono,
+                sample_rate=int(sr),
+                target_rms_db=-18.0,
+                peak_limit_db=-1.5,
+                trim_silence=True,
+            )
+            if self._norm_ref_dir is None:
+                self._norm_ref_dir = tempfile.TemporaryDirectory(prefix="voxdub_cb_refs_")
+            digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+            out_path = Path(self._norm_ref_dir.name) / f"norm_ref_{digest}.wav"
+            atomic_write_wav(out_path, normed, int(sr))
+            self._norm_ref_cache[raw_key] = out_path
+            return str(out_path)
+        except Exception:
+            return str(ref_wav_path)
 
     def load(self) -> None:
         worker_cmd = os.environ.get("VOXDUB_CHATTERBOX_CMD", "").strip()
@@ -155,6 +239,13 @@ class ChatterboxMultilingualAdapter:
         self._backend = None
         self._worker_cmd = None
         self._active_ref_wav = None
+        self._norm_ref_cache.clear()
+        if self._norm_ref_dir is not None:
+            try:
+                self._norm_ref_dir.cleanup()
+            except Exception:
+                pass
+            self._norm_ref_dir = None
         self.is_loaded = False
         clear_unified_memory_caches()
 
@@ -188,7 +279,7 @@ class ChatterboxMultilingualAdapter:
 
         t0 = time.perf_counter()
         try:
-            ref_str = str(ref_wav_path)
+            ref_str = self._get_normalized_ref_path(ref_wav_path)
             gen_kwargs: dict[str, Any] = {
                 "language_id": target_lang.lower(),
                 "exaggeration": params["exaggeration"],
@@ -225,8 +316,15 @@ class ChatterboxMultilingualAdapter:
                 samples = wav_obj.detach().cpu().numpy()
             else:
                 samples = np.asarray(wav_obj)
-            samples = np.squeeze(samples).astype(np.float32)
             sr = int(getattr(self._model, "sr", 24000))
+            target_rms = -23.0 if emotion == EmotionTag.WHISPER else -18.0
+            samples = normalize_speech_audio(
+                samples,
+                sample_rate=sr,
+                target_rms_db=target_rms,
+                peak_limit_db=-1.5,
+                trim_silence=True,
+            )
         except Exception as exc:
             raise SidecarError(
                 code="TTS_ENGINE_ERROR",

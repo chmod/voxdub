@@ -948,3 +948,136 @@ async fn standalone_build_series_profile_and_post_transcribe_hook_override() {
 
     store.close().await;
 }
+
+#[tokio::test]
+async fn auto_mapping_filters_quiet_tail_fragments_and_reuses_source_media_across_llm_models() {
+    use voxdub_core::{build_auto_mapping_table_with_centroids, select_voice_ref_clip};
+
+    // 1. Reproduce exact EL_CHAR_127 failure: 2 rich multi-clip main characters + 1 quiet 1-clip -30.2dB fragment
+    // whose centroid happens to align closely with SRC_SPK_01.
+    let bank = SpeakerBank {
+        series_id: "s1".to_string(),
+        target_lang: "el".to_string(),
+        characters: vec![
+            CharacterVoiceProfile {
+                speaker_id: "EL_CHAR_01".to_string(),
+                display_name: None,
+                clips: vec![
+                    VoiceRefClip {
+                        clip_id: "c1".to_string(),
+                        wav_path: "/tmp/el1_clean.wav".to_string(),
+                        duration_ms: 8500,
+                        emotion: EmotionTag::Neutral,
+                        energy_db: -23.5,
+                    },
+                    VoiceRefClip {
+                        clip_id: "c2".to_string(),
+                        wav_path: "/tmp/el1_whisper.wav".to_string(),
+                        duration_ms: 6000,
+                        emotion: EmotionTag::Whisper,
+                        energy_db: -29.8,
+                    },
+                ],
+                embedding_centroid: Some(vec![0.80, 0.60]),
+            },
+            CharacterVoiceProfile {
+                speaker_id: "EL_CHAR_02".to_string(),
+                display_name: None,
+                clips: vec![
+                    VoiceRefClip {
+                        clip_id: "c3".to_string(),
+                        wav_path: "/tmp/el2_clean.wav".to_string(),
+                        duration_ms: 6200,
+                        emotion: EmotionTag::Excited,
+                        energy_db: -22.7,
+                    },
+                    VoiceRefClip {
+                        clip_id: "c4".to_string(),
+                        wav_path: "/tmp/el2_b.wav".to_string(),
+                        duration_ms: 5100,
+                        emotion: EmotionTag::Neutral,
+                        energy_db: -23.1,
+                    },
+                ],
+                embedding_centroid: Some(vec![0.60, 0.80]),
+            },
+            CharacterVoiceProfile {
+                speaker_id: "EL_CHAR_127".to_string(),
+                display_name: None,
+                clips: vec![VoiceRefClip {
+                    clip_id: "c127".to_string(),
+                    wav_path: "/tmp/el127_whisper.wav".to_string(),
+                    duration_ms: 2261,
+                    emotion: EmotionTag::Whisper,
+                    energy_db: -30.17,
+                }],
+                embedding_centroid: Some(vec![0.99, 0.14]),
+            },
+        ],
+    };
+
+    let segs = vec![TranscriptSegment {
+        segment_id: "seg_0001".to_string(),
+        start_ms: 0,
+        end_ms: 4000,
+        duration_budget_ms: 4000,
+        source_speaker_cluster: "SRC_SPK_01".to_string(),
+        emotion: EmotionTag::Whisper,
+        source_text: "Hello".to_string(),
+        translated_text: None,
+        synthesized_wav_path: None,
+    }];
+    let mut src_centroids = BTreeMap::new();
+    src_centroids.insert("SRC_SPK_01".to_string(), vec![0.99, 0.14]);
+
+    let mapping = build_auto_mapping_table_with_centroids("job_x", &segs, &src_centroids, &bank);
+    assert_ne!(
+        mapping.entries[0].target_speaker_id.as_deref(),
+        Some("EL_CHAR_127"),
+        "must never auto-map main speaker onto a quiet 1-clip -30dB tail fragment"
+    );
+    assert_eq!(
+        mapping.entries[0].target_speaker_id.as_deref(),
+        Some("EL_CHAR_01")
+    );
+
+    // Even when desired_emotion == Whisper, select_voice_ref_clip must prefer audible clean speech (>= -26.5 dB)
+    // over a -29.8 dB quiet fragment so zero-shot TTS doesn't clone a faint -30 dB murmur!
+    let picked = select_voice_ref_clip(&bank.characters[0], EmotionTag::Whisper).unwrap();
+    assert_eq!(picked.clip_id, "c1");
+
+    // 2. Changing translate_model/bible_model on the SAME source video reuses source Demucs stems & WhisperX transcript!
+    let tmp = TempDir::new().unwrap();
+    let (src, refs, out1) = build_fixture_files(tmp.path());
+    let out2 = tmp.path().join("output/dubbed_krikri.mp4");
+    let store = JobStore::open(&tmp.path().join("data")).await.unwrap();
+    let counters = Arc::new(Mutex::new(CallCounters::default()));
+    let media = FakeMedia {
+        counters: counters.clone(),
+    };
+    let sidecar = FakeSidecar {
+        counters: counters.clone(),
+        fail_translate_once: Arc::new(Mutex::new(false)),
+    };
+    let orchestrator = DubOrchestrator::new(store.clone(), &media, &sidecar);
+
+    let req1 = make_request(src.clone(), refs.clone(), out1, true);
+    orchestrator.run(req1).await.unwrap();
+    let (demux_after_1, sep_after_1, tx_after_1) = {
+        let c = counters.lock().unwrap();
+        (c.demux, c.separate, c.transcribe)
+    };
+
+    let mut req2 = make_request(src, refs, out2, true);
+    req2.llm_config.bible_model = "ilsp/llama-krikri-8b-instruct".to_string();
+    req2.llm_config.translate_model = "ilsp/llama-krikri-8b-instruct".to_string();
+    orchestrator.run(req2).await.unwrap();
+
+    {
+        let c = counters.lock().unwrap();
+        assert_eq!(c.demux, demux_after_1, "must reuse cached source demux across LLM changes");
+        assert_eq!(c.separate, sep_after_1, "must reuse cached source Demucs stems across LLM changes");
+        assert_eq!(c.transcribe, tx_after_1, "must reuse cached source WhisperX transcript across LLM changes");
+    }
+    store.close().await;
+}

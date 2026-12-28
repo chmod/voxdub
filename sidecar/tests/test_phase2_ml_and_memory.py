@@ -1213,5 +1213,93 @@ def test_openai_llm_adapter_sends_strict_json_schema_and_handles_extra_keys_or_4
     assert out[0].translated_text == "Η σημερινή περιπέτεια ξεκινά στο μικρό κάστρο."
 
 
+def test_emotion_calibration_and_chatterbox_rms_normalization_and_word_budget(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from voxdub_sidecar.audio_stubs import _classify_emotion_and_energy
+    from voxdub_sidecar.llm.openai_compat import OpenAICompatibleLLMAdapter
+    from voxdub_sidecar.models import (
+        EmotionTag,
+        MappingTable,
+        SeriesStyleGuide,
+        TranscriptSegment,
+    )
+    from voxdub_sidecar.tts.chatterbox_adapter import normalize_speech_audio
+
+    # 1. Normal conversational speech (-23 dB RMS, ~14 dB crest factor) MUST classify as NEUTRAL, not EXCITED or WHISPER!
+    rng = np.random.default_rng(42)
+    t = np.linspace(0.0, 1.5, 24000 * 1, endpoint=False)
+    envelope = 0.5 + 0.5 * np.sin(2.0 * np.pi * 3.0 * t) ** 2
+    speech_like = (0.09 * envelope * (np.sin(2.0 * np.pi * 180.0 * t) + 0.4 * rng.standard_normal(len(t)))).astype(
+        np.float32
+    )
+    emotion, energy_db = _classify_emotion_and_energy(speech_like)
+    assert -28.0 <= energy_db <= -18.0
+    assert emotion == EmotionTag.NEUTRAL
+
+    # 2. Quiet synthesized/reference audio (-31 dB RMS) gets normalized to ~ -18 dBFS without clipping (> -1.5 dBFS ceiling)
+    quiet = (0.025 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    normed = normalize_speech_audio(quiet, target_rms_db=-18.0, peak_limit_db=-1.5)
+    rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(np.square(normed)))))
+    peak_db = 20.0 * np.log10(float(np.max(np.abs(normed))))
+    assert -19.5 <= rms_db <= -16.5
+    assert peak_db <= -1.4
+
+    # 3. Translation batch items include strict `max_words` budget so short 980ms lines don't expand into 3s sentences
+    captured_user_payloads: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        user_msg = json.loads(body["messages"][-1]["content"])
+        captured_user_payloads.append(user_msg)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"translations": [{"segment_id": "s1", "translated_text": "Ευχαριστώ πολύ!"}]},
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    adapter = OpenAICompatibleLLMAdapter(
+        base_url="http://127.0.0.1:11434/v1",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    guide = SeriesStyleGuide(
+        series_id="s",
+        source_lang="en",
+        target_lang="el",
+        characters=[],
+        glossary=[],
+        general_tone_notes="",
+    )
+    segs = [
+        TranscriptSegment(
+            segment_id="s1",
+            start_ms=12736,
+            end_ms=13717,
+            duration_budget_ms=981,
+            source_speaker_cluster="SRC_SPK_01",
+            emotion=EmotionTag.NEUTRAL,
+            source_text="Ah, thank goodness.",
+            translated_text=None,
+            synthesized_wav_path=None,
+        )
+    ]
+    adapter.translate_segments("en", "el", segs, guide, MappingTable(job_id="j", entries=[]), "ilsp/llama-krikri-8b-instruct")
+    sent_seg = captured_user_payloads[0]["segments"][0]
+    assert "max_words" in sent_seg
+    assert 2 <= sent_seg["max_words"] <= 4
+
+
+
 
 

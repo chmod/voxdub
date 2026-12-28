@@ -237,11 +237,13 @@ def _classify_emotion_and_energy(mono_slice: np.ndarray) -> tuple[EmotionTag, fl
     peak = float(np.max(np.abs(mono_slice)))
     crest_db = 20.0 * math.log10(max(peak, 1e-6) / max(rms, 1e-6))
 
-    if energy_db < -28.0:
+    # Calibrated for Demucs-isolated human speech (conversational speech sits around -27..-18 dB
+    # with 12..17 dB crest factor; only true quiet whispers or high-energy shouts leave NEUTRAL).
+    if energy_db < -34.0:
         emotion = EmotionTag.WHISPER
-    elif energy_db > -10.5 and crest_db < 8.5:
+    elif energy_db > -11.5 and crest_db < 9.0:
         emotion = EmotionTag.ANGRY
-    elif energy_db > -13.5 or crest_db > 11.5:
+    elif energy_db > -14.5 or crest_db > 18.5:
         emotion = EmotionTag.EXCITED
     else:
         emotion = EmotionTag.NEUTRAL

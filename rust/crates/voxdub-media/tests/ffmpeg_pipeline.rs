@@ -279,3 +279,119 @@ async fn assemble_and_mix_dub_handles_320_segments_without_hitting_fd_limits() {
     assert!(probe.has_audio);
     assert!((17500..=18500).contains(&probe.duration_ms));
 }
+
+#[tokio::test]
+async fn zero_overlap_guard_wsola_and_stereo_output_prevent_simultaneous_voice_pileup() {
+    let tmp = TempDir::new().unwrap();
+    let source_mp4 = tmp.path().join("src_3s.mp4");
+    generate_synthetic_mp4(&source_mp4, 3);
+
+    // Quiet background (-35 dB) + two back-to-back synthesized clips:
+    // seg_1 starts at 200ms (budget 800ms) with a 2600ms 440Hz WAV (massive overrun!).
+    // seg_2 starts at 1100ms (budget 1000ms) with a 900ms 1200Hz WAV.
+    // Without zero-overlap clamping before next_segment.start_ms, seg_1 (440Hz) bleeds right through seg_2 [1200..2000ms]!
+    let bg_wav = tmp.path().join("quiet_bg.wav");
+    write_fast_pcm16_wav(&bg_wav, 48000, 3000, 110.0);
+
+    let seg1_wav = tmp.path().join("seg1_440hz_2600ms.wav");
+    let seg2_wav = tmp.path().join("seg2_1200hz_900ms.wav");
+    write_fast_pcm16_wav(&seg1_wav, 24000, 2600, 440.0);
+    write_fast_pcm16_wav(&seg2_wav, 24000, 900, 1200.0);
+
+    let segments = vec![
+        TranscriptSegment {
+            segment_id: "s1".to_string(),
+            start_ms: 200,
+            end_ms: 1000,
+            duration_budget_ms: 800,
+            source_speaker_cluster: "SRC_SPK_01".to_string(),
+            emotion: EmotionTag::Neutral,
+            source_text: "Short".to_string(),
+            translated_text: Some("Μικρό".to_string()),
+            synthesized_wav_path: Some(seg1_wav.to_string_lossy().into_owned()),
+        },
+        TranscriptSegment {
+            segment_id: "s2".to_string(),
+            start_ms: 1100,
+            end_ms: 2100,
+            duration_budget_ms: 1000,
+            source_speaker_cluster: "SRC_SPK_01".to_string(),
+            emotion: EmotionTag::Neutral,
+            source_text: "Next line".to_string(),
+            translated_text: Some("Επόμενη πρόταση".to_string()),
+            synthesized_wav_path: Some(seg2_wav.to_string_lossy().into_owned()),
+        },
+    ];
+
+    let engine = FfmpegMediaEngine::default();
+    let mix_wav = tmp.path().join("mix.wav");
+    engine
+        .assemble_and_mix_dub(&bg_wav, &segments, &mix_wav, 3000)
+        .await
+        .unwrap();
+
+    // Inspect PCM samples inside seg_2's window [1250ms..1850ms]: 440Hz from seg_1 MUST NOT overlap seg_2!
+    let raw = std::fs::read(&mix_wav).unwrap();
+    // Skip 44-byte RIFF header (or locate "data" chunk)
+    let data_pos = raw
+        .windows(4)
+        .position(|w| w == b"data")
+        .expect("data chunk")
+        + 8;
+    let pcm: Vec<f64> = raw[data_pos..]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0)
+        .collect();
+    let s_idx = (1250 * 48).min(pcm.len());
+    let e_idx = (1850 * 48).min(pcm.len());
+    let window = &pcm[s_idx..e_idx];
+
+    // Goertzel / DFT magnitude at 440 Hz vs 1200 Hz
+    let mag_at = |freq: f64| -> f64 {
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for (k, &x) in window.iter().enumerate() {
+            let ang = 2.0 * std::f64::consts::PI * freq * (k as f64) / 48000.0;
+            re += x * ang.cos();
+            im -= x * ang.sin();
+        }
+        (re * re + im * im).sqrt()
+    };
+    let m440 = mag_at(440.0);
+    let m1200 = mag_at(1200.0);
+    assert!(
+        m1200 > 15.0 * m440,
+        "seg_1 (440Hz={m440:.1}) bled over seg_2 (1200Hz={m1200:.1})!"
+    );
+
+    // Muxed MP4 must carry 2-channel stereo AAC so all players output full loudness on both L/R channels
+    let out_mp4 = tmp.path().join("stereo_out.mp4");
+    engine
+        .mux_with_provenance(
+            &source_mp4,
+            &mix_wav,
+            &out_mp4,
+            &ProvenanceMetadata {
+                job_id: "j_stereo".to_string(),
+                source_lang: "en".to_string(),
+                target_lang: "el".to_string(),
+                tts_engine: "chatterbox".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let probe_out = Command::new("ffprobe")
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams"])
+        .arg(&out_mp4)
+        .output()
+        .unwrap();
+    let pj: serde_json::Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    let audio_st = pj["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["codec_type"] == "audio")
+        .expect("audio stream");
+    assert_eq!(audio_st["channels"].as_i64(), Some(2), "MP4 audio must be stereo (2 channels)");
+}

@@ -526,27 +526,39 @@ class OpenAICompatibleLLMAdapter:
         if not to_translate:
             return [seg.model_copy(update={"translated_text": None}) for seg in segments]
 
-        syllables_per_sec = 13.0 if target_lang.lower() == "el" else 12.0
+        syllables_per_sec = 4.8 if target_lang.lower() == "el" else 4.5
+        words_per_sec = 2.3 if target_lang.lower() == "el" else 2.5
         request_items: list[dict[str, Any]] = []
         for seg in to_translate:
             entry = mapping_by_cluster.get(seg.source_speaker_cluster)
-            max_syllables = max(2, int(round((seg.duration_budget_ms / 1000.0) * syllables_per_sec)))
+            dur_s = seg.duration_budget_ms / 1000.0
+            src_words = max(1, len(seg.source_text.split()))
+            max_words = max(1, min(src_words + 1, int(round(dur_s * words_per_sec)) + 1))
+            max_syllables = max(2, int(round(dur_s * syllables_per_sec)) + 1)
             request_items.append(
                 {
                     "segment_id": seg.segment_id,
                     "target_speaker_id": entry.target_speaker_id if entry else None,
                     "emotion": seg.emotion.value,
                     "duration_budget_ms": seg.duration_budget_ms,
+                    "max_words": max_words,
                     "target_syllable_ceiling": max_syllables,
                     "source_text": seg.source_text,
                 }
             )
 
+        lang_idiom_rule = (
+            "Write 100% natural, grammatically correct, everyday spoken Modern Greek (Ελληνικά) suitable for children's cartoons. "
+            "NEVER invent nonexistent or archaic words, NEVER mistranslate days of the week or common nouns, and NEVER add extra filler/singing words. "
+            if target_lang.lower() == "el"
+            else f"Write 100% natural, grammatically correct, everyday spoken '{target_lang}' suitable for cartoons. Never add filler words. "
+        )
         system_prompt = (
-            f"You are an expert cartoon dubbing adapter translating from '{source_lang}' to '{target_lang}'. "
-            "Respect character grammatical gender, register notes, glossary terms, and strict isochrony: "
-            "each line MUST fit comfortably within its duration_budget_ms and target_syllable_ceiling "
-            "when spoken aloud with natural cartoon acting. "
+            f"You are an expert cartoon dubbing translator adapting dialogue from '{source_lang}' to '{target_lang}'. "
+            + lang_idiom_rule
+            + "Keep translations concise and punchy: each translated_text MUST stay at or below max_words words "
+            "and target_syllable_ceiling syllables so spoken audio fits strictly inside duration_budget_ms without overlapping the next line. "
+            "Respect character grammatical gender, register notes, and glossary terms. "
             "Use 'preceding_context' strictly as read-only continuity context; translate ONLY 'segments'. "
             'Return ONLY JSON in the form: {"translations": [{"segment_id": "...", "translated_text": "..."}]}.'
         )

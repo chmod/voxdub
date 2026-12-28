@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::process::Command;
 use voxdub_core::{
-    MediaEngine, MediaProbe, ProvenanceMetadata, Result, TranscriptSegment, VoxdubError,
+    EmotionTag, MediaEngine, MediaProbe, ProvenanceMetadata, Result, TranscriptSegment, VoxdubError,
 };
 
 static MEDIA_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -19,6 +19,17 @@ pub fn compute_bounded_atempo(actual_ms: u64, budget_ms: u64) -> Option<f64> {
     }
     let ratio = (actual_ms as f64) / (safe_budget as f64);
     Some(ratio.clamp(1.0, 1.20))
+}
+
+fn compute_slot_atempo(actual_ms: u64, budget_ms: u64, max_slot_ms: u64) -> Option<f64> {
+    let target_ms = budget_ms.min(max_slot_ms).max(1);
+    if actual_ms <= target_ms {
+        return None;
+    }
+    let ratio = (actual_ms as f64) / (target_ms as f64);
+    // Allow up to 1.35x pitch-preserving correlation-locked WSOLA speedup when needed to avoid bleeding into next line
+    let ceiling = if actual_ms > max_slot_ms { 1.35 } else { 1.22 };
+    Some(ratio.clamp(1.0, ceiling))
 }
 
 fn next_media_tmp_path(target: &Path, suffix_ext: &str) -> Result<PathBuf> {
@@ -226,15 +237,20 @@ impl MediaEngine for FfmpegMediaEngine {
         let mut dialogue_timeline = vec![0.0_f32; total_samples];
         let mut placed_any = false;
 
-        for seg in synthesized_segments {
-            let Some(wav_str) = &seg.synthesized_wav_path else {
-                continue;
-            };
-            let wav_path = Path::new(wav_str);
-            if !wav_path.exists() {
-                continue;
-            }
+        // Sort segments by start_ms so every line knows the exact non-overlapping ceiling before the next line begins.
+        let mut ordered_segs: Vec<&TranscriptSegment> = synthesized_segments
+            .iter()
+            .filter(|s| {
+                s.synthesized_wav_path
+                    .as_deref()
+                    .map(|p| Path::new(p).exists())
+                    .unwrap_or(false)
+            })
+            .collect();
+        ordered_segs.sort_by_key(|s| (s.start_ms, s.end_ms));
 
+        for (idx, seg) in ordered_segs.iter().enumerate() {
+            let wav_path = Path::new(seg.synthesized_wav_path.as_deref().unwrap());
             let (mut mono_48k, actual_ms) = match read_wav_mono_48k(wav_path) {
                 Ok(decoded) => decoded,
                 Err(_) => self.decode_fallback_mono_48k(wav_path).await?,
@@ -243,9 +259,36 @@ impl MediaEngine for FfmpegMediaEngine {
                 continue;
             }
 
-            if let Some(factor) = compute_bounded_atempo(actual_ms, seg.duration_budget_ms) {
-                mono_48k = time_compress_hann_overlap(&mono_48k, factor, TARGET_SR);
+            let next_start_ms = ordered_segs.get(idx + 1).map(|next| next.start_ms);
+            let max_slot_ms = match next_start_ms {
+                Some(ns) if ns > seg.start_ms + 30 => ns - seg.start_ms - 25,
+                Some(ns) if ns > seg.start_ms => (ns - seg.start_ms).max(1),
+                _ => safe_total_ms.saturating_sub(seg.start_ms).max(1),
+            };
+
+            if let Some(factor) = compute_slot_atempo(actual_ms, seg.duration_budget_ms, max_slot_ms)
+            {
+                mono_48k = time_compress_wsola(&mono_48k, factor, TARGET_SR);
             }
+
+            // Hard zero-overlap guard: never allow any line to bleed past max_slot_ms into the next speaker's line!
+            let max_slot_samples = ((max_slot_ms as u128 * TARGET_SR as u128) / 1000).max(1) as usize;
+            if mono_48k.len() > max_slot_samples {
+                mono_48k.truncate(max_slot_samples);
+                let fade = ((TARGET_SR as usize * 25) / 1000).min(mono_48k.len() / 2);
+                apply_cosine_fade_out(&mut mono_48k, fade);
+            } else {
+                let fade = ((TARGET_SR as usize * 10) / 1000).min(mono_48k.len() / 4);
+                apply_cosine_fade_out(&mut mono_48k, fade);
+            }
+
+            // Per-line broadcast loudness normalization (-17.5 dBFS normal / -22.5 dBFS whisper)
+            let target_db = if seg.emotion == EmotionTag::Whisper {
+                -22.5
+            } else {
+                -17.5
+            };
+            normalize_clip_rms_in_place(&mut mono_48k, target_db, -1.5);
 
             let start_sample = ((seg.start_ms as u128 * TARGET_SR as u128) / 1000) as usize;
             if start_sample >= total_samples {
@@ -275,10 +318,10 @@ impl MediaEngine for FfmpegMediaEngine {
             args.push("-i".to_string());
             args.push(tmp_dialogue_wav.to_string_lossy().into_owned());
             format!(
-                "[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,apad,atrim=0:{total_sec:.4}[bg_raw];\
+                "[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,apad,atrim=0:{total_sec:.4},volume=0.65[bg_raw];\
                  [1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,apad,atrim=0:{total_sec:.4},asplit=2[dlg][sc];\
-                 [bg_raw][sc]sidechaincompress=threshold=0.015:ratio=6:attack=15:release=180[bg_ducked];\
-                 [bg_ducked][dlg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[out]"
+                 [bg_raw][sc]sidechaincompress=threshold=0.012:ratio=8:attack=10:release=220[bg_ducked];\
+                 [bg_ducked][dlg]amix=inputs=2:weights='0.60 1.40':duration=first:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=9,aresample=48000[out]"
             )
         };
 
@@ -347,6 +390,8 @@ impl MediaEngine for FfmpegMediaEngine {
             "copy".to_string(),
             "-c:a".to_string(),
             "aac".to_string(),
+            "-ac".to_string(),
+            "2".to_string(),
             "-b:a".to_string(),
             "192k".to_string(),
             "-shortest".to_string(),
@@ -497,18 +542,18 @@ fn read_wav_mono_48k(path: &Path) -> std::result::Result<(Vec<f32>, u64), String
     Ok((resampled, duration_ms))
 }
 
-/// Pitch-preserving Hann-grain overlap-add time compression for bounded `1.0 < factor <= 1.20`.
-fn time_compress_hann_overlap(samples: &[f32], factor: f64, sample_rate: u32) -> Vec<f32> {
+/// Cross-correlation-synchronized WSOLA (Waveform Similarity Overlap-Add) time compression.
+/// Aligns pitch periods within ±10 ms on every 30 ms Hann grain so voiced speech never comb-filters.
+fn time_compress_wsola(samples: &[f32], factor: f64, sample_rate: u32) -> Vec<f32> {
     if factor <= 1.001 || samples.len() < 256 {
         return samples.to_vec();
     }
     let out_len = ((samples.len() as f64) / factor).round().max(1.0) as usize;
-    // 25 ms grain (1200 samples @ 48 kHz), clamped for tiny clips
-    let win_len = ((sample_rate as usize * 25) / 1000)
+    let win_len = ((sample_rate as usize * 30) / 1000)
         .min(samples.len() / 2)
         .max(64);
     let synth_hop = (win_len / 2).max(1);
-    let analysis_hop = ((synth_hop as f64) * factor).round().max(1.0) as usize;
+    let max_seek = ((sample_rate as usize * 10) / 1000).min(synth_hop);
 
     let mut window = Vec::with_capacity(win_len);
     for i in 0..win_len {
@@ -519,19 +564,67 @@ fn time_compress_hann_overlap(samples: &[f32], factor: f64, sample_rate: u32) ->
     let mut out = vec![0.0_f32; out_len];
     let mut norm = vec![0.0_f32; out_len];
 
-    let mut in_pos = 0_usize;
+    let mut prev_chosen_in: Option<usize> = None;
+    let mut frame_idx = 0_usize;
     let mut out_pos = 0_usize;
-    while out_pos < out_len && in_pos < samples.len() {
+
+    while out_pos < out_len {
+        let nominal_in = (((out_pos as f64) * factor).round() as usize)
+            .min(samples.len().saturating_sub(1));
+
+        let chosen_in = if let Some(prev_in) = prev_chosen_in {
+            let natural_next = prev_in + synth_hop;
+            if natural_next + synth_hop < samples.len() {
+                let ref_slice = &samples[natural_next..natural_next + synth_hop];
+                let lo = nominal_in.saturating_sub(max_seek);
+                let hi = (nominal_in + max_seek).min(samples.len().saturating_sub(win_len));
+                if lo <= hi {
+                    let mut best_pos = nominal_in.min(hi).max(lo);
+                    let mut best_corr = f64::NEG_INFINITY;
+                    let mut cand = lo;
+                    while cand <= hi {
+                        let cand_slice = &samples[cand..cand + synth_hop];
+                        let mut dot = 0.0_f64;
+                        let mut e_cand = 1e-9_f64;
+                        // Stride by 2 for sub-millisecond correlation search at 48 kHz
+                        for k in (0..synth_hop).step_by(2) {
+                            let r = ref_slice[k] as f64;
+                            let c = cand_slice[k] as f64;
+                            dot += r * c;
+                            e_cand += c * c;
+                        }
+                        let score = dot / e_cand.sqrt();
+                        if score > best_corr {
+                            best_corr = score;
+                            best_pos = cand;
+                        }
+                        cand += 2;
+                    }
+                    best_pos
+                } else {
+                    nominal_in
+                }
+            } else {
+                nominal_in
+            }
+        } else {
+            0
+        };
+
+        if chosen_in >= samples.len() {
+            break;
+        }
         let n = win_len
             .min(out_len - out_pos)
-            .min(samples.len() - in_pos);
+            .min(samples.len() - chosen_in);
         for i in 0..n {
             let w = window[i];
-            out[out_pos + i] += samples[in_pos + i] * w;
+            out[out_pos + i] += samples[chosen_in + i] * w;
             norm[out_pos + i] += w;
         }
-        out_pos += synth_hop;
-        in_pos += analysis_hop;
+        prev_chosen_in = Some(chosen_in);
+        frame_idx += 1;
+        out_pos = frame_idx * synth_hop;
     }
 
     for i in 0..out_len {
@@ -540,6 +633,47 @@ fn time_compress_hann_overlap(samples: &[f32], factor: f64, sample_rate: u32) ->
         }
     }
     out
+}
+
+fn apply_cosine_fade_out(samples: &mut [f32], fade_len: usize) {
+    if fade_len < 2 || samples.len() <= fade_len {
+        return;
+    }
+    let start = samples.len() - fade_len;
+    for i in 0..fade_len {
+        let phase = (std::f64::consts::PI * (i as f64)) / (fade_len as f64);
+        let gain = (0.5 * (1.0 + phase.cos())) as f32;
+        samples[start + i] *= gain;
+    }
+}
+
+fn normalize_clip_rms_in_place(samples: &mut [f32], target_rms_db: f64, peak_limit_db: f64) {
+    if samples.is_empty() {
+        return;
+    }
+    let mut sum_sq = 0.0_f64;
+    for &s in samples.iter() {
+        let v = s as f64;
+        sum_sq += v * v;
+    }
+    let rms = (sum_sq / (samples.len() as f64)).sqrt();
+    if rms < 1e-6 {
+        return;
+    }
+    let target_rms = 10.0_f64.powf(target_rms_db / 20.0);
+    let max_boost = 10.0_f64.powf(20.0 / 20.0);
+    let gain = (target_rms / rms).min(max_boost);
+    let peak_limit = 10.0_f64.powf(peak_limit_db / 20.0);
+
+    for s in samples.iter_mut() {
+        let scaled = (*s as f64) * gain;
+        let limited = if scaled.abs() > peak_limit {
+            peak_limit * (scaled / peak_limit).tanh()
+        } else {
+            scaled
+        };
+        *s = limited.clamp(-peak_limit, peak_limit) as f32;
+    }
 }
 
 fn write_pcm16_mono_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<()> {

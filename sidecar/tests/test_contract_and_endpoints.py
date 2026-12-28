@@ -749,10 +749,10 @@ def test_optional_tts_adapters_report_dependency_diagnostics_and_support_worker_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Verify exact spec emotion mapping for Chatterbox
-    assert CHATTERBOX_EMOTION_PARAMS[EmotionTag.NEUTRAL]["exaggeration"] == pytest.approx(0.45)
-    assert CHATTERBOX_EMOTION_PARAMS[EmotionTag.EXCITED]["exaggeration"] == pytest.approx(0.80)
-    assert CHATTERBOX_EMOTION_PARAMS[EmotionTag.ANGRY]["exaggeration"] == pytest.approx(0.85)
+    # Verify calibrated multilingual dubbing emotion mapping for Chatterbox (steady articulation, no 0.80+ over-exaggeration warble)
+    assert CHATTERBOX_EMOTION_PARAMS[EmotionTag.NEUTRAL]["exaggeration"] == pytest.approx(0.35)
+    assert CHATTERBOX_EMOTION_PARAMS[EmotionTag.EXCITED]["exaggeration"] == pytest.approx(0.55)
+    assert CHATTERBOX_EMOTION_PARAMS[EmotionTag.ANGRY]["exaggeration"] == pytest.approx(0.60)
     assert CHATTERBOX_EMOTION_PARAMS[EmotionTag.WHISPER]["exaggeration"] == pytest.approx(0.25)
 
     # Without optional weights or external worker env vars, adapters raise structured 503 TTS_DEPENDENCY_MISSING
