@@ -40,6 +40,8 @@ pub struct CharacterVoiceProfile {
     pub speaker_id: String,
     pub display_name: Option<String>,
     pub clips: Vec<VoiceRefClip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_centroid: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -244,6 +246,14 @@ pub struct DubJobManifest {
     pub source_video_sha256: String,
     pub reference_video_paths: Vec<String>,
     pub reference_video_sha256s: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separate_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diarize_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_engine: Option<String>,
     pub source_lang: String,
     pub target_lang: String,
     pub tts_engine: String,

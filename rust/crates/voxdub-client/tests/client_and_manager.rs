@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -25,7 +26,18 @@ async fn start_mock_sidecar(fail_synthesize: bool) -> (SocketAddr, tokio::task::
                 Json(HealthResponse {
                     status: "ok".to_string(),
                     loaded_tts: Some("chatterbox".to_string()),
+                    loaded_stage: Some("tts:chatterbox".to_string()),
                     available_tts: vec!["mock".to_string(), "chatterbox".to_string()],
+                    available_separate_engines: vec![
+                        "demucs".to_string(),
+                        "dsp_stub".to_string(),
+                    ],
+                    available_diarize_engines: vec![
+                        "pyannote".to_string(),
+                        "vad_stub".to_string(),
+                    ],
+                    available_asr_engines: vec!["whisperx".to_string(), "vad_stub".to_string()],
+                    hf_token_configured: true,
                     device: "mlx".to_string(),
                 })
             }),
@@ -34,6 +46,7 @@ async fn start_mock_sidecar(fail_synthesize: bool) -> (SocketAddr, tokio::task::
             "/separate",
             post(|Json(payload): Json<Value>| async move {
                 assert_eq!(payload["job_id"], json!("job_123"));
+                assert_eq!(payload["engine"], json!("demucs"));
                 assert!(payload.get("input_wav_path").is_some());
                 assert!(payload.get("output_dir").is_some());
                 Json(SeparateResponse {
@@ -46,6 +59,7 @@ async fn start_mock_sidecar(fail_synthesize: bool) -> (SocketAddr, tokio::task::
             "/diarize-and-bank",
             post(|Json(payload): Json<Value>| async move {
                 assert_eq!(payload["target_lang"], json!("el"));
+                assert_eq!(payload["engine"], json!("pyannote"));
                 assert!(payload["vocals_wav_paths"].is_array());
                 Json(SpeakerBank {
                     series_id: payload["series_id"].as_str().unwrap().to_string(),
@@ -60,6 +74,7 @@ async fn start_mock_sidecar(fail_synthesize: bool) -> (SocketAddr, tokio::task::
                             emotion: EmotionTag::Neutral,
                             energy_db: -18.0,
                         }],
+                        embedding_centroid: Some(vec![0.8, 0.6]),
                     }],
                 })
             }),
@@ -68,6 +83,10 @@ async fn start_mock_sidecar(fail_synthesize: bool) -> (SocketAddr, tokio::task::
             "/transcribe",
             post(|Json(payload): Json<Value>| async move {
                 assert_eq!(payload["lang"], json!("en"));
+                assert_eq!(payload["engine"], json!("whisperx"));
+                assert_eq!(payload["diarize"], json!(true));
+                let mut speaker_centroids = BTreeMap::new();
+                speaker_centroids.insert("SRC_SPK_01".to_string(), vec![0.8, 0.6]);
                 Json(TranscribeResponse {
                     segments: vec![TranscriptSegment {
                         segment_id: "seg_01".to_string(),
@@ -80,6 +99,7 @@ async fn start_mock_sidecar(fail_synthesize: bool) -> (SocketAddr, tokio::task::
                         translated_text: None,
                         synthesized_wav_path: None,
                     }],
+                    speaker_centroids,
                 })
             }),
         )
@@ -181,6 +201,20 @@ async fn round_trips_all_seven_wire_contract_endpoints_against_mock_server() {
     let health = client.health().await.unwrap();
     assert_eq!(health.status, "ok");
     assert_eq!(health.loaded_tts.as_deref(), Some("chatterbox"));
+    assert_eq!(health.loaded_stage.as_deref(), Some("tts:chatterbox"));
+    assert!(health.hf_token_configured);
+    assert_eq!(
+        health.available_separate_engines,
+        vec!["demucs".to_string(), "dsp_stub".to_string()]
+    );
+    assert_eq!(
+        health.available_diarize_engines,
+        vec!["pyannote".to_string(), "vad_stub".to_string()]
+    );
+    assert_eq!(
+        health.available_asr_engines,
+        vec!["whisperx".to_string(), "vad_stub".to_string()]
+    );
     assert_eq!(health.device, "mlx");
 
     let sep = client
@@ -188,6 +222,7 @@ async fn round_trips_all_seven_wire_contract_endpoints_against_mock_server() {
             job_id: "job_123".to_string(),
             input_wav_path: "/tmp/in.wav".to_string(),
             output_dir: "/tmp/stems".to_string(),
+            engine: "demucs".to_string(),
         })
         .await
         .unwrap();
@@ -200,20 +235,31 @@ async fn round_trips_all_seven_wire_contract_endpoints_against_mock_server() {
             target_lang: "el".to_string(),
             vocals_wav_paths: vec!["/tmp/ref_vocals.wav".to_string()],
             output_dir: "/tmp/bank".to_string(),
+            engine: "pyannote".to_string(),
         })
         .await
         .unwrap();
     assert_eq!(bank.characters[0].speaker_id, "EL_CHAR_01");
+    assert_eq!(
+        bank.characters[0].embedding_centroid,
+        Some(vec![0.8_f32, 0.6_f32])
+    );
 
     let tx = client
         .transcribe(&TranscribeRequest {
             job_id: "job_123".to_string(),
             lang: "en".to_string(),
             vocals_wav_path: "/tmp/vocals.wav".to_string(),
+            engine: "whisperx".to_string(),
+            diarize: true,
         })
         .await
         .unwrap();
     assert_eq!(tx.segments.len(), 1);
+    assert_eq!(
+        tx.speaker_centroids.get("SRC_SPK_01"),
+        Some(&vec![0.8_f32, 0.6_f32])
+    );
 
     let llm_config = LlmJobConfig {
         backend: LlmBackend::OpenaiCompat,

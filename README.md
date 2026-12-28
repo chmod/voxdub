@@ -6,7 +6,7 @@ Given **raw cartoon videos only** (no text scripts, subtitles, or pre-cut voice 
 - **1 source cartoon video** (English visuals + SFX/music bed)
 - **1 or more reference cartoon videos** from the same series in a target secondary language (defaulting to Greek `el`, language-parameterized across all contracts)
 
-`voxdub` extracts stems and character voice references from the target-language videos, builds a series style guide, translates speech windows within cartoon duration budgets, synthesizes character-cloned target-language audio, ducks the original SFX/music bed, embeds **EU AI Act Article 50** synthetic-audio provenance metadata, and muxes a dubbed `.mp4`.
+`voxdub` separates clean dialogue stems from the SFX/music bed via **Hybrid Transformer Demucs (`htdemucs`)**, clusters recurring character voices across multiple reference episodes via **`pyannote.audio`**, transcribes and aligns speech via **`WhisperX`**, builds a series style guide and translates lines within cartoon duration budgets via local **Ollama** (or any OpenAI-compatible LLM), synthesizes voice-cloned character dialogue via **`Chatterbox Multilingual` (`chatterbox-mlx`)**, ducks the original SFX/music bed, embeds **EU AI Act Article 50** provenance metadata, and muxes a dubbed `.mp4`.
 
 ---
 
@@ -17,133 +17,114 @@ voxdub/
 ├── contract/
 │   ├── openapi.json                    # Exported FastAPI OpenAPI 3.1 contract
 │   └── schemas/                        # Draft 2020-12 JSON Schemas shared by Rust & Python
-│       ├── series_profile.schema.json
-│       ├── speaker_bank.schema.json
-│       ├── series_style_guide.schema.json
-│       ├── transcript_segment.schema.json
-│       ├── mapping_table.schema.json
-│       └── dub_job_manifest.schema.json
 ├── rust/                               # Slice A: Deterministic Core, Media & CLI (zero ML deps)
 │   └── crates/
-│       ├── voxdub-core/                # Schemas, content-addressed DAG, SQLite ledger, atomic FS
-│       ├── voxdub-media/               # ffmpeg demux, bounded atempo, ducking, loudnorm, mux, provenance
+│       ├── voxdub-core/                # Schemas, content-addressed DAG, SeriesProfile & SQLite ledger
+│       ├── voxdub-media/               # ffmpeg demux, 2-input timeline mix, ducking, loudnorm, provenance
 │       ├── voxdub-client/              # 127.0.0.1 HTTP client & Python sidecar lifecycle manager
-│       └── voxdub-cli/                 # clap CLI (`voxdub dub run`, `voxdub purge`)
+│       └── voxdub-cli/                 # clap CLI (`dub run`, `profile`, `map`, `purge`)
 └── sidecar/                            # Slice B: Local FastAPI ML Sidecar (uv, Python 3.11)
     ├── voxdub_sidecar/
-    │   ├── app.py                      # Local REST endpoints (/health, /separate, /diarize-and-bank, ...)
-    │   ├── audio_stubs.py              # Phase 1 DSP stem separation & RMS-VAD voice banking/ASR stubs
-    │   ├── llm/                        # Swappable LLMAdapter (stub + Ollama / mlx_lm / OpenAI-compat)
-    │   └── tts/                        # Swappable TTSAdapter + 24 GB unified-memory single-model manager
-    └── benchmarks/
-        ├── benchmark_lines_el.json     # 10 original cartoon EN->EL lines across 4 emotion tags
-        └── benchmark_greek_tts.py      # Multi-engine Greek TTS benchmark & Markdown/JSON reporter
+    │   ├── memory.py                   # UnifiedMemoryCoordinator (single resident model on 24 GB Macs)
+    │   ├── separation/                 # htdemucs (MPS) + dsp_stub fallback
+    │   ├── diarization/                # pyannote.audio cross-episode voice banking + vad_stub fallback
+    │   ├── asr/                        # WhisperX word-aligned multi-speaker ASR + vad_stub fallback
+    │   ├── llm/                        # Batched Ollama / OpenAI-compatible LLMAdapter + stub fallback
+    │   └── tts/                        # Chatterbox-MLX / Zonos / MOSS-TTS + mock adapters
+    ├── workers/audio_ml/               # Isolated uv ML environment (demucs + pyannote.audio + whisperx)
+    └── benchmarks/                     # 10-line Greek cartoon zero-shot TTS benchmark
 ```
-
-Rust and Python communicate **exclusively** over `http://127.0.0.1:<port>` via JSON payloads referencing local file paths inside `<data_dir>/jobs/<job_id>/`.
 
 ---
 
-## Prerequisites
+## Setup (macOS Apple Silicon)
 
-- **macOS (Apple Silicon recommended)** with `ffmpeg` / `ffprobe` (`brew install ffmpeg`)
-- **Rust stable** (`rustup`)
-- **`uv`** (`brew install uv`, Python 3.11 environment managed automatically via `sidecar/pyproject.toml`)
-
-Sync the base sidecar environment:
+### 1. Python Sidecar, Audio ML Worker & Chatterbox-MLX
 ```bash
-uv sync --directory sidecar
-```
-
-### Installing Local Apple Silicon Open-Weight TTS Engines
-To keep the base lockfile conflict-free, optional zero-shot TTS back-ends are installed as `uv` extras or isolated workers:
-
-```bash
-# Option A: Chatterbox Multilingual via Apple Silicon MLX (recommended on M-series Macs)
+# Base FastAPI sidecar + Apple Silicon MLX Chatterbox zero-shot TTS
 uv sync --directory sidecar --extra chatterbox-mlx
 
-# Option B: Chatterbox Multilingual via PyTorch MPS
-uv sync --directory sidecar --extra chatterbox-torch
+# Isolated Audio ML worker (htdemucs + pyannote.audio + whisperx)
+uv sync --directory sidecar/workers/audio_ml
+
+# Build optimized Rust CLI binary
+~/.cargo/bin/cargo build --release --manifest-path rust/Cargo.toml -p voxdub-cli
 ```
 
-For **Zyphra ZONOS3-Mini (`zonos`)** or **OpenMOSS (`moss_tts`)**, either install into the sidecar environment or point `VOXDUB_ZONOS_CMD` / `VOXDUB_MOSS_TTS_CMD` at an isolated `uv` worker command so conflicting transitive ML dependencies never collide. An offline deterministic `mock` engine is always built in for testing.
+### 2. HuggingFace Token for Gated `pyannote.audio` Diarization
+`pyannote/speaker-diarization-3.1` requires accepting two free model licenses on HuggingFace:
+1. Accept terms at `https://huggingface.co/pyannote/speaker-diarization-3.1`
+2. Accept terms at `https://huggingface.co/pyannote/segmentation-3.0`
+3. Export a read-only HuggingFace access token (or save it once to `~/.cache/huggingface/token`):
+```bash
+export HF_TOKEN="hf_your_token_here"
+```
+
+### 3. Local LLM Server (Ollama)
+By default, Phase 2 routes `/extract-bible` and `/translate` to local **Ollama** (`http://127.0.0.1:11434/v1`) using `qwen2.5:14b` (or override `--bible-model` / `--translate-model` with Greek/translation specialists such as `ilsp/llama-krikri-8b-instruct` or `utter-project/eurollm-9b-instruct`).
 
 ---
 
-## Quickstart
+## Usage (`voxdub`)
 
-### 1. Run a Dubbing Job (`voxdub dub run`)
+### 1. One-Command Full Dubbing Run (`voxdub dub run`)
+Automatically builds (or reuses) a cached `SeriesProfile` from `gr1..gr4.mp4`, auto-matches English speakers to Greek character voices by `pyannote` voice-embedding cosine similarity, translates via Ollama in 20-line batches, synthesizes via `chatterbox-mlx`, ducks the Demucs background bed, and muxes `dubbed_gr.mp4`:
+
 ```bash
-cargo run --manifest-path rust/Cargo.toml -p voxdub-cli -- \
-  dub run \
-  --source /path/to/english_episode.mp4 \
-  --refs /path/to/greek_ref_ep1.mp4 /path/to/greek_ref_ep2.mp4 \
+export HF_TOKEN="hf_your_token_here"
+
+./rust/target/release/voxdub dub run \
+  --source ~/Downloads/en.mp4 \
+  --refs ~/Downloads/gr1.mp4 ~/Downloads/gr2.mp4 ~/Downloads/gr3.mp4 ~/Downloads/gr4.mp4 \
   --target-lang el \
   --tts-engine chatterbox \
-  -o /path/to/dubbed_greek.mp4
+  -o ~/Downloads/dubbed_gr.mp4
 ```
-- When run interactively, `voxdub` prompts for media-rights and voice-cloning consent attestation before creating or advancing a job (pass `--attest-rights` in automated pipelines where you hold full rights).
-- Re-running with identical inputs resumes from SQLite checkpoints under `./.voxdub-data/`.
+*(Add `--interactive-map` to pause right after English transcription and review/override speaker assignments in the terminal before translation and TTS begin.)*
 
-### 2. Attach Job-Specific Local LLMs (`/extract-bible` & `/translate`)
-`voxdub` supports separate model routing for **Series Style Guide extraction** (`--bible-model`) and **isochronous/duration-constrained cartoon translation** (`--translate-model`) against any OpenAI-compatible local server (**Ollama**, **`mlx_lm.server`**, **LM Studio**, **`llama.cpp`**):
+### 2. Reusable Series Profile (`voxdub profile`)
+Build the series voice bank + editable `style_guide.json` once, then dub any number of English episodes without re-processing the reference videos:
 
 ```bash
-cargo run --manifest-path rust/Cargo.toml -p voxdub-cli -- \
-  dub run \
-  --source /path/to/english_episode.mp4 \
-  --refs /path/to/greek_ref_ep1.mp4 /path/to/greek_ref_ep2.mp4 \
+./rust/target/release/voxdub profile build \
+  --refs ~/Downloads/gr1.mp4 ~/Downloads/gr2.mp4 ~/Downloads/gr3.mp4 ~/Downloads/gr4.mp4 \
+  --target-lang el
+
+./rust/target/release/voxdub profile list
+
+# Dub another episode reusing the cached series_id (picks up any edits to style_guide.json!)
+./rust/target/release/voxdub dub run \
+  --source ~/Downloads/en_ep2.mp4 \
+  --series <SERIES_ID> \
   --target-lang el \
-  --tts-engine chatterbox \
-  --llm-backend openai-compat \
-  --llm-base-url http://127.0.0.1:11434/v1 \
-  --bible-model utter-project/eurollm-9b-instruct \
-  --translate-model ilsp/llama-krikri-8b-instruct \
-  -o /path/to/dubbed_greek.mp4
-```
-Recommended specialized open-weight models on 24 GB Apple Silicon:
-- **Greek spoken idiom & cartoon register:** `ILSP/Llama-Krikri-8B-Instruct`, `ILSP/Meltemi-7B-Instruct`
-- **Terminology-constrained EU translation:** `utter-project/EuroLLM-9B-Instruct`, `Unbabel/TowerInstruct-7B-v0.2`
-
-### 3. Run the 10-Line Greek Cartoon TTS Benchmark
-Pass either a local reference `.wav` or a raw target-language cartoon video (from which `ffmpeg` automatically extracts a 10 s reference clip):
-
-```bash
-uv run --directory sidecar python benchmarks/benchmark_greek_tts.py \
-  --ref-media /path/to/greek_ref_ep1.mp4 \
-  --engines chatterbox zonos \
-  --output-dir ./.voxdub-data/benchmarks/el_run_01
-```
-Outputs per-line `.wav` files plus `benchmark_report.md` and `benchmark_report.json` (load time, synthesis latency, Real-Time Factor, duration-budget delta %, and peak RSS memory).
-
-### 4. Inspect EU AI Act Article 50 Provenance & Purge Local Data
-Verify embedded synthetic-audio provenance tags on any output `.mp4`:
-```bash
-ffprobe -v quiet -print_format json -show_format /path/to/dubbed_greek.mp4
+  -o ~/Downloads/dubbed_gr_ep2.mp4
 ```
 
-Wipe all local stems, extracted voice clips, manifests, and SQLite state in one command:
+### 3. Inspect & Remap Speakers (`voxdub map`)
 ```bash
-cargo run --manifest-path rust/Cargo.toml -p voxdub-cli -- purge --all
+# View detected English speakers, talk time, sample dialogue, similarity scores & clip paths
+./rust/target/release/voxdub map show --job <JOB_ID>
+
+# Remap speakers or skip SFX clusters (re-runs only Translation -> TTS -> Mux!)
+./rust/target/release/voxdub map set \
+  --job <JOB_ID> \
+  --assign SRC_SPK_01=EL_CHAR_02 \
+  --skip SRC_SPK_04
+```
+
+### 4. Verify Provenance Metadata & Purge Local Data
+```bash
+ffprobe -v quiet -print_format json -show_format ~/Downloads/dubbed_gr.mp4
+
+# Delete all cached jobs, series profiles, stems, voice clips, and SQLite rows
+./rust/target/release/voxdub purge --all
 ```
 
 ---
 
 ## Running Tests
 
-Zero media or voice fixtures are stored in the repository; test suites synthesize transient audio/video fixtures via `ffmpeg -f lavfi`:
-
 ```bash
-# Python sidecar contract, endpoint, and benchmark tests
-uv run --directory sidecar pytest -v
-
-# Rust workspace unit, ffmpeg media, contract parity, and cross-process CLI E2E tests
-cargo test --manifest-path rust/Cargo.toml --workspace
+uv run --no-sync --directory sidecar pytest -v
+~/.cargo/bin/cargo test --manifest-path rust/Cargo.toml --workspace
 ```
-
----
-
-## Compliance & Safety Guardrails
-- **BYO Local Media Only:** No YouTube/web downloaders, scrapers, DRM bypasses, or remote SaaS telemetry. Sidecar binds strictly to `127.0.0.1`.
-- **Empty-Shell Repo:** Ships zero cartoon video/audio clips, zero voice embeddings, and zero franchise style guides.
-- **EU AI Act Article 50 Readiness:** Explicit rights/consent attestation gate + default machine-readable provenance metadata (`ai_generated_audio=true`, `ai_provenance_standard=EU-AI-Act-Article-50`) + `voxdub purge`.

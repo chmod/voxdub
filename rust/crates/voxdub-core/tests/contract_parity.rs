@@ -78,7 +78,7 @@ fn series_profile_matches_canonical_schema_and_rejects_unknown_fields() {
 }
 
 #[test]
-fn speaker_bank_matches_canonical_schema_with_nullable_display_name() {
+fn speaker_bank_matches_canonical_schema_with_nullable_display_name_and_centroids() {
     let bank = SpeakerBank {
         series_id: "series_abc123".to_string(),
         target_lang: "el".to_string(),
@@ -93,6 +93,7 @@ fn speaker_bank_matches_canonical_schema_with_nullable_display_name() {
                     emotion: EmotionTag::Excited,
                     energy_db: -18.4,
                 }],
+                embedding_centroid: None,
             },
             CharacterVoiceProfile {
                 speaker_id: "EL_CHAR_02".to_string(),
@@ -120,12 +121,37 @@ fn speaker_bank_matches_canonical_schema_with_nullable_display_name() {
                         energy_db: -28.5,
                     },
                 ],
+                embedding_centroid: Some(vec![0.6, 0.8, 0.0]),
             },
         ],
     };
 
     let serialized = serde_json::to_value(&bank).unwrap();
+    assert!(
+        serialized["characters"][0]
+            .get("embedding_centroid")
+            .is_none(),
+        "None embedding_centroid must be omitted via skip_serializing_if"
+    );
+    assert!(
+        serialized["characters"][1]
+            .get("embedding_centroid")
+            .unwrap()
+            .is_array(),
+        "Some embedding_centroid must serialize as JSON number array"
+    );
     assert_validates_against_canonical("speaker_bank.schema.json", &serialized);
+
+    // Also verify explicit null in JSON deserializes cleanly to None and validates
+    let mut with_explicit_null = serialized.clone();
+    with_explicit_null["characters"][0]["embedding_centroid"] = Value::Null;
+    assert_validates_against_canonical("speaker_bank.schema.json", &with_explicit_null);
+    let parsed_null: SpeakerBank = serde_json::from_value(with_explicit_null).unwrap();
+    assert_eq!(parsed_null.characters[0].embedding_centroid, None);
+    assert_eq!(
+        parsed_null.characters[1].embedding_centroid,
+        Some(vec![0.6_f32, 0.8_f32, 0.0_f32])
+    );
 
     let generated = serde_json::to_value(schema_for!(SpeakerBank)).unwrap();
     let canonical = load_schema("speaker_bank.schema.json");
@@ -272,14 +298,18 @@ fn dub_job_manifest_matches_canonical_schema_across_all_enums() {
         source_video_sha256: "aaaa".repeat(16),
         reference_video_paths: vec!["/tmp/el_1.mp4".to_string()],
         reference_video_sha256s: vec!["bbbb".repeat(16)],
+        series_id: Some("series_abc12345".to_string()),
+        separate_engine: Some("demucs".to_string()),
+        diarize_engine: Some("pyannote".to_string()),
+        asr_engine: Some("whisperx".to_string()),
         source_lang: "en".to_string(),
         target_lang: "el".to_string(),
         tts_engine: "chatterbox".to_string(),
         llm_config: LlmJobConfig {
             backend: LlmBackend::OpenaiCompat,
             base_url: "http://127.0.0.1:11434/v1".to_string(),
-            bible_model: "ilsp/llama-krikri-8b-instruct".to_string(),
-            translate_model: "utter-project/eurollm-9b-instruct".to_string(),
+            bible_model: "qwen2.5:14b".to_string(),
+            translate_model: "qwen2.5:14b".to_string(),
         },
         attestation: RightsAttestation {
             attested: true,
@@ -293,14 +323,28 @@ fn dub_job_manifest_matches_canonical_schema_across_all_enums() {
 
     let serialized = serde_json::to_value(&manifest).unwrap();
     assert_eq!(serialized["llm_config"]["backend"], json!("openai-compat"));
+    assert_eq!(serialized["series_id"], json!("series_abc12345"));
+    assert_eq!(serialized["separate_engine"], json!("demucs"));
+    assert_eq!(serialized["diarize_engine"], json!("pyannote"));
+    assert_eq!(serialized["asr_engine"], json!("whisperx"));
     assert_validates_against_canonical("dub_job_manifest.schema.json", &serialized);
 
-    // Also verify Stub + InteractivePrompt variants validate cleanly
+    // Also verify Stub + InteractivePrompt + None optional Phase 2 fields validate cleanly
     let mut manifest_stub = manifest.clone();
     manifest_stub.llm_config.backend = LlmBackend::Stub;
     manifest_stub.attestation.method = AttestationMethod::InteractivePrompt;
+    manifest_stub.series_id = None;
+    manifest_stub.separate_engine = None;
+    manifest_stub.diarize_engine = None;
+    manifest_stub.asr_engine = None;
+    manifest_stub.reference_video_paths.clear();
+    manifest_stub.reference_video_sha256s.clear();
     let serialized_stub = serde_json::to_value(&manifest_stub).unwrap();
     assert_eq!(serialized_stub["llm_config"]["backend"], json!("stub"));
+    assert!(serialized_stub.get("series_id").is_none());
+    assert!(serialized_stub.get("separate_engine").is_none());
+    assert!(serialized_stub.get("diarize_engine").is_none());
+    assert!(serialized_stub.get("asr_engine").is_none());
     assert_validates_against_canonical("dub_job_manifest.schema.json", &serialized_stub);
 
     let generated = serde_json::to_value(schema_for!(DubJobManifest)).unwrap();

@@ -9,14 +9,18 @@ fn base_inputs() -> JobIdInputs {
     JobIdInputs {
         source_video_sha256: "1111".repeat(16),
         reference_video_sha256s: vec!["bbbb".repeat(16), "aaaa".repeat(16)],
+        series_id: Some("series_1234abcd".to_string()),
         source_lang: "en".to_string(),
         target_lang: "el".to_string(),
+        separate_engine: "demucs".to_string(),
+        diarize_engine: "pyannote".to_string(),
+        asr_engine: "whisperx".to_string(),
         tts_engine: "chatterbox".to_string(),
         llm_config: LlmJobConfig {
             backend: LlmBackend::Stub,
             base_url: "http://127.0.0.1:11434/v1".to_string(),
-            bible_model: "ilsp/llama-krikri-8b-instruct".to_string(),
-            translate_model: "utter-project/eurollm-9b-instruct".to_string(),
+            bible_model: "qwen2.5:14b".to_string(),
+            translate_model: "qwen2.5:14b".to_string(),
         },
     }
 }
@@ -70,6 +74,26 @@ fn compute_job_id_changes_when_any_hashed_dimension_changes() {
     let mut diff_translate = base_inputs();
     diff_translate.llm_config.translate_model = "tower-instruct".to_string();
     assert_ne!(baseline, compute_job_id(&diff_translate));
+
+    let mut diff_series = base_inputs();
+    diff_series.series_id = Some("series_other999".to_string());
+    assert_ne!(baseline, compute_job_id(&diff_series));
+
+    let mut diff_series_none = base_inputs();
+    diff_series_none.series_id = None;
+    assert_ne!(baseline, compute_job_id(&diff_series_none));
+
+    let mut diff_sep = base_inputs();
+    diff_sep.separate_engine = "dsp_stub".to_string();
+    assert_ne!(baseline, compute_job_id(&diff_sep));
+
+    let mut diff_diarize = base_inputs();
+    diff_diarize.diarize_engine = "vad_stub".to_string();
+    assert_ne!(baseline, compute_job_id(&diff_diarize));
+
+    let mut diff_asr = base_inputs();
+    diff_asr.asr_engine = "vad_stub".to_string();
+    assert_ne!(baseline, compute_job_id(&diff_asr));
 }
 
 #[test]

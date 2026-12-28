@@ -8,11 +8,13 @@ use tempfile::TempDir;
 use voxdub_core::{
     AttestationMethod, CharacterVoiceProfile, DagStep, DiarizeAndBankRequest, DubJobManifest,
     DubJobRequest, DubOrchestrator, EmotionTag, ExtractBibleRequest, GlossaryTerm, HealthResponse,
-    JobStore, LlmBackend, LlmJobConfig, MediaEngine, MediaProbe, ProvenanceMetadata, Result,
-    RightsAttestation, SeparateRequest, SeparateResponse, SeriesStyleGuide, SidecarApi,
-    SpeakerBank, StepStatus, StyleCharacterEntry, SynthesizeRequest, SynthesizeResponse,
+    JobStore, LlmBackend, LlmJobConfig, MapAction, MediaEngine, MediaProbe,
+    PostTranscribeContext, ProvenanceMetadata, Result, RightsAttestation, SeparateRequest,
+    SeparateResponse, SeriesProfileBuildRequest, SeriesStyleGuide, SidecarApi, SpeakerBank,
+    SpeakerMapEntry, StepStatus, StyleCharacterEntry, SynthesizeRequest, SynthesizeResponse,
     TranscribeRequest, TranscribeResponse, TranscriptSegment, TranslateRequest, TranslateResponse,
-    VoiceRefClip, VoxdubError, read_json_file,
+    VoiceRefClip, VoxdubError, atomic_write_json, build_auto_mapping_table_with_centroids,
+    cosine_similarity, read_json_file,
 };
 
 #[derive(Default)]
@@ -22,10 +24,14 @@ struct CallCounters {
     mix: usize,
     mux: usize,
     separate: usize,
+    separate_requests: Vec<SeparateRequest>,
     diarize: usize,
+    diarize_requests: Vec<DiarizeAndBankRequest>,
     transcribe: usize,
+    transcribe_requests: Vec<TranscribeRequest>,
     extract_bible: usize,
     translate: usize,
+    translate_requests: Vec<TranslateRequest>,
     synthesize: Vec<SynthesizeRequest>,
 }
 
@@ -96,13 +102,22 @@ impl SidecarApi for FakeSidecar {
         Ok(HealthResponse {
             status: "ok".to_string(),
             loaded_tts: None,
+            loaded_stage: None,
             available_tts: vec!["mock".to_string()],
+            available_separate_engines: vec!["demucs".to_string(), "dsp_stub".to_string()],
+            available_diarize_engines: vec!["pyannote".to_string(), "vad_stub".to_string()],
+            available_asr_engines: vec!["whisperx".to_string(), "vad_stub".to_string()],
+            hf_token_configured: true,
             device: "mps".to_string(),
         })
     }
 
     async fn separate(&self, req: &SeparateRequest) -> Result<SeparateResponse> {
-        self.counters.lock().unwrap().separate += 1;
+        {
+            let mut c = self.counters.lock().unwrap();
+            c.separate += 1;
+            c.separate_requests.push(req.clone());
+        }
         let out_dir = Path::new(&req.output_dir);
         fs::create_dir_all(out_dir).unwrap();
         let vocals = out_dir.join("vocals.wav");
@@ -116,7 +131,11 @@ impl SidecarApi for FakeSidecar {
     }
 
     async fn diarize_and_bank(&self, req: &DiarizeAndBankRequest) -> Result<SpeakerBank> {
-        self.counters.lock().unwrap().diarize += 1;
+        {
+            let mut c = self.counters.lock().unwrap();
+            c.diarize += 1;
+            c.diarize_requests.push(req.clone());
+        }
         let out_dir = Path::new(&req.output_dir);
         fs::create_dir_all(out_dir).unwrap();
         let c1_neutral = out_dir.join("el_char_01_neutral.wav");
@@ -150,6 +169,7 @@ impl SidecarApi for FakeSidecar {
                             energy_db: -15.0,
                         },
                     ],
+                    embedding_centroid: None,
                 },
                 CharacterVoiceProfile {
                     speaker_id: "EL_CHAR_02".to_string(),
@@ -170,21 +190,26 @@ impl SidecarApi for FakeSidecar {
                             energy_db: -12.5,
                         },
                     ],
+                    embedding_centroid: None,
                 },
             ],
         })
     }
 
     async fn transcribe(&self, req: &TranscribeRequest) -> Result<TranscribeResponse> {
-        self.counters.lock().unwrap().transcribe += 1;
+        {
+            let mut c = self.counters.lock().unwrap();
+            c.transcribe += 1;
+            c.transcribe_requests.push(req.clone());
+        }
         if req.lang == "en" {
             Ok(TranscribeResponse {
                 segments: vec![
                     TranscriptSegment {
                         segment_id: "seg_01".to_string(),
                         start_ms: 100,
-                        end_ms: 1100,
-                        duration_budget_ms: 1000,
+                        end_ms: 1300,
+                        duration_budget_ms: 1200,
                         source_speaker_cluster: "SRC_SPK_01".to_string(),
                         emotion: EmotionTag::Excited,
                         source_text: "Let's go!".to_string(),
@@ -214,6 +239,7 @@ impl SidecarApi for FakeSidecar {
                         synthesized_wav_path: None,
                     },
                 ],
+                speaker_centroids: BTreeMap::new(),
             })
         } else {
             Ok(TranscribeResponse {
@@ -228,6 +254,7 @@ impl SidecarApi for FakeSidecar {
                     translated_text: None,
                     synthesized_wav_path: None,
                 }],
+                speaker_centroids: BTreeMap::new(),
             })
         }
     }
@@ -255,7 +282,11 @@ impl SidecarApi for FakeSidecar {
     }
 
     async fn translate(&self, req: &TranslateRequest) -> Result<TranslateResponse> {
-        self.counters.lock().unwrap().translate += 1;
+        {
+            let mut c = self.counters.lock().unwrap();
+            c.translate += 1;
+            c.translate_requests.push(req.clone());
+        }
         {
             let mut fail = self.fail_translate_once.lock().unwrap();
             if *fail {
@@ -318,14 +349,18 @@ fn make_request(
     DubJobRequest {
         source_video_path: src,
         reference_video_paths: refs,
+        series_id: None,
         source_lang: "en".to_string(),
         target_lang: "el".to_string(),
+        separate_engine: "demucs".to_string(),
+        diarize_engine: "pyannote".to_string(),
+        asr_engine: "whisperx".to_string(),
         tts_engine: "mock".to_string(),
         llm_config: LlmJobConfig {
             backend: LlmBackend::Stub,
             base_url: "http://127.0.0.1:11434/v1".to_string(),
-            bible_model: "ilsp/llama-krikri-8b-instruct".to_string(),
-            translate_model: "utter-project/eurollm-9b-instruct".to_string(),
+            bible_model: "qwen2.5:14b".to_string(),
+            translate_model: "qwen2.5:14b".to_string(),
         },
         attestation: RightsAttestation {
             attested,
@@ -572,6 +607,344 @@ async fn orchestrator_emits_step_and_substep_progress_events() {
             "second run must report CachedSkip for cached steps"
         );
     }
+
+    store.close().await;
+}
+
+#[test]
+fn cosine_similarity_auto_mapping_assigns_distinct_primary_voices_and_falls_back_by_speaking_duration()
+{
+    let clip = VoiceRefClip {
+        clip_id: "c".to_string(),
+        wav_path: "/tmp/c.wav".to_string(),
+        duration_ms: 5000,
+        emotion: EmotionTag::Neutral,
+        energy_db: -18.0,
+    };
+    let bank = SpeakerBank {
+        series_id: "series_cos".to_string(),
+        target_lang: "el".to_string(),
+        characters: vec![
+            CharacterVoiceProfile {
+                speaker_id: "EL_CHAR_01".to_string(),
+                display_name: None,
+                clips: vec![clip.clone()],
+                embedding_centroid: Some(vec![1.0, 0.0, 0.0]),
+            },
+            CharacterVoiceProfile {
+                speaker_id: "EL_CHAR_02".to_string(),
+                display_name: None,
+                clips: vec![clip.clone()],
+                embedding_centroid: Some(vec![0.0, 1.0, 0.0]),
+            },
+        ],
+    };
+
+    // SRC_SPK_01 speaks longest (5000 ms) and matches EL_CHAR_02 ([0.02, 0.99, 0.0]).
+    // SRC_SPK_02 speaks second longest (3000 ms) and ALSO leans slightly toward EL_CHAR_02 ([0.6, 0.8, 0.0]),
+    //   but because EL_CHAR_02 is claimed and EL_CHAR_01 is unassigned (M=2 <= K=2 for top-2),
+    //   SRC_SPK_02 gets unassigned EL_CHAR_01!
+    // SRC_SPK_03 speaks shortest (700 ms, M=3 > K=2); all K used, so gets best cosine EL_CHAR_02!
+    let segments = vec![
+        TranscriptSegment {
+            segment_id: "s1".to_string(),
+            start_ms: 0,
+            end_ms: 700,
+            duration_budget_ms: 700,
+            source_speaker_cluster: "SRC_SPK_03".to_string(),
+            emotion: EmotionTag::Neutral,
+            source_text: "Minor".to_string(),
+            translated_text: None,
+            synthesized_wav_path: None,
+        },
+        TranscriptSegment {
+            segment_id: "s2".to_string(),
+            start_ms: 1000,
+            end_ms: 6000,
+            duration_budget_ms: 5000,
+            source_speaker_cluster: "SRC_SPK_01".to_string(),
+            emotion: EmotionTag::Neutral,
+            source_text: "Lead 1".to_string(),
+            translated_text: None,
+            synthesized_wav_path: None,
+        },
+        TranscriptSegment {
+            segment_id: "s3".to_string(),
+            start_ms: 6500,
+            end_ms: 9500,
+            duration_budget_ms: 3000,
+            source_speaker_cluster: "SRC_SPK_02".to_string(),
+            emotion: EmotionTag::Neutral,
+            source_text: "Lead 2".to_string(),
+            translated_text: None,
+            synthesized_wav_path: None,
+        },
+    ];
+
+    let mut centroids = BTreeMap::new();
+    centroids.insert("SRC_SPK_01".to_string(), vec![0.02, 0.99, 0.0]);
+    centroids.insert("SRC_SPK_02".to_string(), vec![0.60, 0.80, 0.0]);
+    centroids.insert("SRC_SPK_03".to_string(), vec![0.05, 0.98, 0.0]);
+
+    assert!(cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]).unwrap() > 0.999);
+    assert!(cosine_similarity(&[1.0, 0.0], &[1.0, 0.0, 0.0]).is_none());
+
+    let mapped = build_auto_mapping_table_with_centroids("job_cos", &segments, &centroids, &bank);
+    assert_eq!(mapped.entries.len(), 3);
+    // Ranked by speaking duration: SRC_SPK_01 (5000ms), SRC_SPK_02 (3000ms), SRC_SPK_03 (700ms)
+    assert_eq!(mapped.entries[0].source_speaker_cluster, "SRC_SPK_01");
+    assert_eq!(
+        mapped.entries[0].target_speaker_id.as_deref(),
+        Some("EL_CHAR_02")
+    );
+    assert_eq!(mapped.entries[1].source_speaker_cluster, "SRC_SPK_02");
+    assert_eq!(
+        mapped.entries[1].target_speaker_id.as_deref(),
+        Some("EL_CHAR_01")
+    );
+    assert_eq!(mapped.entries[2].source_speaker_cluster, "SRC_SPK_03");
+    assert_eq!(
+        mapped.entries[2].target_speaker_id.as_deref(),
+        Some("EL_CHAR_02")
+    );
+
+    // Fallback without centroids uses speaking-duration rank round-robin (NOT timeline first-appearance!)
+    let fallback =
+        build_auto_mapping_table_with_centroids("job_fb", &segments, &BTreeMap::new(), &bank);
+    assert_eq!(fallback.entries[0].source_speaker_cluster, "SRC_SPK_01");
+    assert_eq!(
+        fallback.entries[0].target_speaker_id.as_deref(),
+        Some("EL_CHAR_01")
+    );
+    assert_eq!(fallback.entries[1].source_speaker_cluster, "SRC_SPK_02");
+    assert_eq!(
+        fallback.entries[1].target_speaker_id.as_deref(),
+        Some("EL_CHAR_02")
+    );
+    assert_eq!(fallback.entries[2].source_speaker_cluster, "SRC_SPK_03");
+    assert_eq!(
+        fallback.entries[2].target_speaker_id.as_deref(),
+        Some("EL_CHAR_01")
+    );
+}
+
+#[tokio::test]
+async fn cross_episode_series_profile_reuse_skips_ref_pipelines_and_honors_manual_style_guide_edits()
+{
+    let tmp = TempDir::new().unwrap();
+    let (ep1_src, refs, ep1_out) = build_fixture_files(tmp.path());
+    let ep2_src = tmp.path().join("en_ep2.mp4");
+    let ep2_out = tmp.path().join("output/ep2_el.mp4");
+    let ep3_src = tmp.path().join("en_ep3.mp4");
+    let ep3_out = tmp.path().join("output/ep3_el.mp4");
+    fs::write(&ep2_src, b"fake_source_ep2_mp4_bytes").unwrap();
+    fs::write(&ep3_src, b"fake_source_ep3_mp4_bytes").unwrap();
+
+    let store = JobStore::open(&tmp.path().join("data")).await.unwrap();
+    let counters = Arc::new(Mutex::new(CallCounters::default()));
+    let media = FakeMedia {
+        counters: counters.clone(),
+    };
+    let sidecar = FakeSidecar {
+        counters: counters.clone(),
+        fail_translate_once: Arc::new(Mutex::new(false)),
+    };
+    let orchestrator = DubOrchestrator::new(store.clone(), &media, &sidecar);
+
+    // Episode 1 builds and caches SeriesProfile in <data_dir>/profiles/<series_id>/
+    let mut req_ep1 = make_request(ep1_src, refs.clone(), ep1_out, true);
+    req_ep1.separate_engine = "dsp-stub".to_string();
+    req_ep1.diarize_engine = "vad-stub".to_string();
+    req_ep1.asr_engine = "vad-stub".to_string();
+
+    let m1 = orchestrator.run(req_ep1).await.unwrap();
+    let series_id = m1.series_id.clone().expect("manifest must record series_id");
+    assert_eq!(m1.separate_engine.as_deref(), Some("dsp_stub"));
+    assert_eq!(m1.diarize_engine.as_deref(), Some("vad_stub"));
+    assert_eq!(m1.asr_engine.as_deref(), Some("vad_stub"));
+    assert!(
+        store
+            .job_dir(&m1.job_id)
+            .join("source_centroids.json")
+            .exists(),
+        "Transcribed must persist source_centroids.json"
+    );
+
+    let cached_profile = store
+        .get_series_profile(&series_id)
+        .await
+        .unwrap()
+        .expect("Episode 1 must cache SeriesProfile in SQLite");
+    assert!(Path::new(&cached_profile.speaker_bank_path).exists());
+    assert!(Path::new(&cached_profile.style_guide_path).exists());
+
+    {
+        let c = counters.lock().unwrap();
+        assert_eq!(c.demux, 3);
+        assert_eq!(c.separate, 3);
+        assert!(c.separate_requests.iter().all(|r| r.engine == "dsp_stub"));
+        assert_eq!(c.diarize, 1);
+        assert_eq!(c.diarize_requests[0].engine, "vad_stub");
+        assert_eq!(c.transcribe, 3);
+        // Source transcribe has diarize=true; reference transcribes have diarize=false
+        assert!(c.transcribe_requests[0].diarize);
+        assert!(!c.transcribe_requests[1].diarize);
+        assert!(!c.transcribe_requests[2].diarize);
+        assert_eq!(c.extract_bible, 1);
+        assert_eq!(c.translate, 1);
+    }
+
+    // User manually edits <data_dir>/profiles/<series_id>/style_guide.json on disk!
+    let mut edited_guide: SeriesStyleGuide =
+        read_json_file(Path::new(&cached_profile.style_guide_path)).unwrap();
+    edited_guide.general_tone_notes = "USER_EDITED_PIRATE_SLANG".to_string();
+    atomic_write_json(Path::new(&cached_profile.style_guide_path), &edited_guide).unwrap();
+
+    // Episode 2 passes --series <series_id> with ZERO reference_video_paths!
+    let mut req_ep2 = make_request(ep2_src, vec![], ep2_out.clone(), true);
+    req_ep2.series_id = Some(series_id.clone());
+    req_ep2.separate_engine = "dsp_stub".to_string();
+    req_ep2.diarize_engine = "vad_stub".to_string();
+    req_ep2.asr_engine = "vad_stub".to_string();
+
+    let m2 = orchestrator.run(req_ep2).await.unwrap();
+    assert_eq!(m2.current_step, DagStep::Completed);
+    assert!(ep2_out.exists());
+
+    {
+        let c = counters.lock().unwrap();
+        assert_eq!(c.demux, 4, "Episode 2 must demux ONLY source video (0 refs)");
+        assert_eq!(
+            c.separate, 4,
+            "Episode 2 must separate ONLY source video (0 refs)"
+        );
+        assert_eq!(
+            c.diarize, 1,
+            "Episode 2 must make ZERO /diarize-and-bank calls"
+        );
+        assert_eq!(
+            c.transcribe, 4,
+            "Episode 2 must transcribe ONLY source video (0 refs)"
+        );
+        assert_eq!(
+            c.extract_bible, 1,
+            "Episode 2 must make ZERO /extract-bible calls"
+        );
+        assert_eq!(c.translate, 2);
+        assert_eq!(
+            c.translate_requests[1].style_guide.general_tone_notes,
+            "USER_EDITED_PIRATE_SLANG",
+            "Episode 2 must pick up manual user edits to profiles/<series_id>/style_guide.json"
+        );
+    }
+
+    // Episode 3 passes the same refs WITHOUT explicit --series: hash match ALSO reuses cached profile!
+    let req_ep3 = make_request(ep3_src, refs, ep3_out.clone(), true);
+    let m3 = orchestrator.run(req_ep3).await.unwrap();
+    assert_eq!(m3.current_step, DagStep::Completed);
+    assert!(ep3_out.exists());
+    {
+        let c = counters.lock().unwrap();
+        assert_eq!(c.demux, 5, "Episode 3 must also skip reference demux");
+        assert_eq!(c.separate, 5, "Episode 3 must also skip reference separate");
+        assert_eq!(c.diarize, 1, "Episode 3 must also skip diarize_and_bank");
+        assert_eq!(
+            c.transcribe, 5,
+            "Episode 3 must also skip reference transcribe"
+        );
+        assert_eq!(c.extract_bible, 1, "Episode 3 must also skip extract_bible");
+    }
+
+    store.close().await;
+}
+
+#[tokio::test]
+async fn standalone_build_series_profile_and_post_transcribe_hook_override() {
+    let tmp = TempDir::new().unwrap();
+    let (src, refs, out) = build_fixture_files(tmp.path());
+    let store = JobStore::open(&tmp.path().join("data")).await.unwrap();
+    let counters = Arc::new(Mutex::new(CallCounters::default()));
+    let media = FakeMedia {
+        counters: counters.clone(),
+    };
+    let sidecar = FakeSidecar {
+        counters: counters.clone(),
+        fail_translate_once: Arc::new(Mutex::new(false)),
+    };
+    let orchestrator = DubOrchestrator::new(store.clone(), &media, &sidecar);
+
+    // Rejects empty refs when series_id does not exist
+    let missing_err = orchestrator
+        .run(make_request(src.clone(), vec![], out.clone(), true))
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_err, VoxdubError::InvalidInput(_)));
+
+    // Build standalone SeriesProfile via `build_series_profile`
+    let profile = orchestrator
+        .build_series_profile(SeriesProfileBuildRequest {
+            series_id: None,
+            reference_video_paths: refs,
+            source_lang: "en".to_string(),
+            target_lang: "el".to_string(),
+            separate_engine: "dsp-stub".to_string(),
+            diarize_engine: "vad-stub".to_string(),
+            asr_engine: "vad-stub".to_string(),
+            llm_config: LlmJobConfig {
+                backend: LlmBackend::Stub,
+                base_url: "http://127.0.0.1:11434/v1".to_string(),
+                bible_model: "qwen2.5:14b".to_string(),
+                translate_model: "qwen2.5:14b".to_string(),
+            },
+            attestation: RightsAttestation {
+                attested: true,
+                attested_at_utc: "2026-12-28T09:00:00Z".to_string(),
+                method: AttestationMethod::CliFlag,
+            },
+        })
+        .await
+        .unwrap();
+
+    assert!(profile.series_id.starts_with("series_"));
+    assert!(Path::new(&profile.speaker_bank_path).exists());
+    assert!(Path::new(&profile.style_guide_path).exists());
+
+    // Now run episode with post-transcribe interactive hook overriding SRC_SPK_01=EL_CHAR_02 and SRC_SPK_03=skip
+    let orchestrator_with_hook = DubOrchestrator::new(store.clone(), &media, &sidecar)
+        .with_post_transcribe_hook(|ctx: PostTranscribeContext<'_>| {
+            let mut updated = ctx.mapping.clone();
+            updated.entries = vec![
+                SpeakerMapEntry {
+                    source_speaker_cluster: "SRC_SPK_01".to_string(),
+                    action: MapAction::Map,
+                    target_speaker_id: Some("EL_CHAR_02".to_string()),
+                },
+                SpeakerMapEntry {
+                    source_speaker_cluster: "SRC_SPK_02".to_string(),
+                    action: MapAction::Map,
+                    target_speaker_id: Some("EL_CHAR_01".to_string()),
+                },
+                SpeakerMapEntry {
+                    source_speaker_cluster: "SRC_SPK_03".to_string(),
+                    action: MapAction::SkipSfx,
+                    target_speaker_id: None,
+                },
+            ];
+            Ok(Some(updated))
+        });
+
+    let mut req = make_request(src, vec![], out, true);
+    req.series_id = Some(profile.series_id.clone());
+    let manifest = orchestrator_with_hook.run(req).await.unwrap();
+    assert_eq!(manifest.current_step, DagStep::Completed);
+
+    let synth_calls = counters.lock().unwrap().synthesize.clone();
+    // SRC_SPK_03 was skipped, so only 2 segments synthesized!
+    assert_eq!(synth_calls.len(), 2);
+    // seg_01 (SRC_SPK_01 -> overridden to EL_CHAR_02 -> highest energy el_char_02_high.wav)
+    assert!(synth_calls[0].ref_wav_path.ends_with("el_char_02_high.wav"));
+    // seg_02 (SRC_SPK_02 -> overridden to EL_CHAR_01 -> Angry fallback highest energy el_char_01_excited.wav)
+    assert!(synth_calls[1].ref_wav_path.ends_with("el_char_01_excited.wav"));
 
     store.close().await;
 }

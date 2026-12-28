@@ -51,9 +51,37 @@ pub trait MediaEngine: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
+    #[serde(default)]
     pub loaded_tts: Option<String>,
+    #[serde(default)]
+    pub loaded_stage: Option<String>,
+    #[serde(default)]
     pub available_tts: Vec<String>,
+    #[serde(default)]
+    pub available_separate_engines: Vec<String>,
+    #[serde(default)]
+    pub available_diarize_engines: Vec<String>,
+    #[serde(default)]
+    pub available_asr_engines: Vec<String>,
+    #[serde(default)]
+    pub hf_token_configured: bool,
     pub device: String,
+}
+
+fn default_separate_engine() -> String {
+    "demucs".to_string()
+}
+
+fn default_diarize_engine() -> String {
+    "pyannote".to_string()
+}
+
+fn default_asr_engine() -> String {
+    "whisperx".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +89,8 @@ pub struct SeparateRequest {
     pub job_id: String,
     pub input_wav_path: String,
     pub output_dir: String,
+    #[serde(default = "default_separate_engine")]
+    pub engine: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +106,8 @@ pub struct DiarizeAndBankRequest {
     pub target_lang: String,
     pub vocals_wav_paths: Vec<String>,
     pub output_dir: String,
+    #[serde(default = "default_diarize_engine")]
+    pub engine: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,11 +115,17 @@ pub struct TranscribeRequest {
     pub job_id: String,
     pub lang: String,
     pub vocals_wav_path: String,
+    #[serde(default = "default_asr_engine")]
+    pub engine: String,
+    #[serde(default = "default_true")]
+    pub diarize: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscribeResponse {
     pub segments: Vec<TranscriptSegment>,
+    #[serde(default)]
+    pub speaker_centroids: BTreeMap<String, Vec<f32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

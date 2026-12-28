@@ -11,8 +11,12 @@ use crate::models::LlmJobConfig;
 pub struct JobIdInputs {
     pub source_video_sha256: String,
     pub reference_video_sha256s: Vec<String>,
+    pub series_id: Option<String>,
     pub source_lang: String,
     pub target_lang: String,
+    pub separate_engine: String,
+    pub diarize_engine: String,
+    pub asr_engine: String,
     pub tts_engine: String,
     pub llm_config: LlmJobConfig,
 }
@@ -33,8 +37,20 @@ pub fn compute_job_id(inputs: &JobIdInputs) -> String {
     for r in &sorted_refs {
         update_length_prefixed(&mut hasher, r);
     }
+    match &inputs.series_id {
+        Some(sid) => {
+            hasher.update([1_u8]);
+            update_length_prefixed(&mut hasher, sid);
+        }
+        None => {
+            hasher.update([0_u8]);
+        }
+    }
     update_length_prefixed(&mut hasher, &inputs.source_lang);
     update_length_prefixed(&mut hasher, &inputs.target_lang);
+    update_length_prefixed(&mut hasher, &inputs.separate_engine);
+    update_length_prefixed(&mut hasher, &inputs.diarize_engine);
+    update_length_prefixed(&mut hasher, &inputs.asr_engine);
     update_length_prefixed(&mut hasher, &inputs.tts_engine);
     update_length_prefixed(&mut hasher, inputs.llm_config.backend.as_str());
     update_length_prefixed(&mut hasher, &inputs.llm_config.bible_model);

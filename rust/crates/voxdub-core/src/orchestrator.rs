@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -20,16 +20,39 @@ use crate::traits::{
     SidecarApi, SynthesizeRequest, TranscribeRequest, TranslateRequest,
 };
 
+pub const MAPPING_USER_OVERRIDE_FILE: &str = "mapping_user_override.json";
+
+pub fn normalize_engine_name(raw: &str) -> String {
+    raw.trim().replace('-', "_")
+}
+
 #[derive(Debug, Clone)]
 pub struct DubJobRequest {
     pub source_video_path: PathBuf,
     pub reference_video_paths: Vec<PathBuf>,
+    pub series_id: Option<String>,
     pub source_lang: String,
     pub target_lang: String,
+    pub separate_engine: String,
+    pub diarize_engine: String,
+    pub asr_engine: String,
     pub tts_engine: String,
     pub llm_config: LlmJobConfig,
     pub attestation: RightsAttestation,
     pub output_video_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct SeriesProfileBuildRequest {
+    pub series_id: Option<String>,
+    pub reference_video_paths: Vec<PathBuf>,
+    pub source_lang: String,
+    pub target_lang: String,
+    pub separate_engine: String,
+    pub diarize_engine: String,
+    pub asr_engine: String,
+    pub llm_config: LlmJobConfig,
+    pub attestation: RightsAttestation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,13 +79,56 @@ pub struct ProgressEvent {
     pub message: String,
 }
 
+pub struct PostTranscribeContext<'a> {
+    pub job_id: &'a str,
+    pub job_dir: &'a Path,
+    pub source_segments: &'a [TranscriptSegment],
+    pub source_centroids: &'a BTreeMap<String, Vec<f32>>,
+    pub speaker_bank: &'a SpeakerBank,
+    pub mapping: MappingTable,
+}
+
 type ProgressCallback<'a> = Box<dyn Fn(ProgressEvent) + Send + Sync + 'a>;
+type PostTranscribeHook<'a> =
+    Box<dyn Fn(PostTranscribeContext<'_>) -> Result<Option<MappingTable>> + Send + Sync + 'a>;
+
+pub async fn load_valid_cached_series_profile(
+    store: &JobStore,
+    series_id: &str,
+) -> Result<Option<SeriesProfile>> {
+    let Some(profile) = store.get_series_profile(series_id).await? else {
+        return Ok(None);
+    };
+    let bank_path = Path::new(&profile.speaker_bank_path);
+    let guide_path = Path::new(&profile.style_guide_path);
+    if !bank_path.exists() || !guide_path.exists() {
+        return Ok(None);
+    }
+    let Ok(bank) = read_json_file::<SpeakerBank>(bank_path) else {
+        return Ok(None);
+    };
+    // Propagate JSON syntax errors in style_guide.json so manual user edits with typos fail clearly
+    // rather than silently clobbering their edited file.
+    let _: SeriesStyleGuide = read_json_file(guide_path)?;
+    if bank.characters.is_empty() {
+        return Ok(None);
+    }
+    for ch in &bank.characters {
+        for clip in &ch.clips {
+            if !Path::new(&clip.wav_path).exists() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(profile))
+}
 
 pub struct DubOrchestrator<'a> {
     store: JobStore,
     media: &'a dyn MediaEngine,
     sidecar: &'a dyn SidecarApi,
     progress_cb: Option<ProgressCallback<'a>>,
+    post_transcribe_hook: Option<PostTranscribeHook<'a>>,
 }
 
 impl<'a> DubOrchestrator<'a> {
@@ -72,6 +138,7 @@ impl<'a> DubOrchestrator<'a> {
             media,
             sidecar,
             progress_cb: None,
+            post_transcribe_hook: None,
         }
     }
 
@@ -80,6 +147,14 @@ impl<'a> DubOrchestrator<'a> {
         F: Fn(ProgressEvent) + Send + Sync + 'a,
     {
         self.progress_cb = Some(Box::new(callback));
+        self
+    }
+
+    pub fn with_post_transcribe_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(PostTranscribeContext<'_>) -> Result<Option<MappingTable>> + Send + Sync + 'a,
+    {
+        self.post_transcribe_hook = Some(Box::new(hook));
         self
     }
 
@@ -101,31 +176,263 @@ impl<'a> DubOrchestrator<'a> {
         }
     }
 
-    pub async fn run(&self, req: DubJobRequest) -> Result<DubJobManifest> {
+    pub async fn build_series_profile(
+        &self,
+        req: SeriesProfileBuildRequest,
+    ) -> Result<SeriesProfile> {
         if !req.attestation.attested {
             return Err(VoxdubError::RightsNotAttested);
         }
         if req.reference_video_paths.is_empty() {
             return Err(VoxdubError::InvalidInput(
-                "at least one reference video path is required".to_string(),
+                "at least one reference video path is required to build a series profile"
+                    .to_string(),
             ));
         }
 
-        let source_sha = sha256_file(&req.source_video_path)?;
+        let separate_engine = normalize_engine_name(&req.separate_engine);
+        let diarize_engine = normalize_engine_name(&req.diarize_engine);
+        let asr_engine = normalize_engine_name(&req.asr_engine);
+
         let mut ref_shas = Vec::with_capacity(req.reference_video_paths.len());
         for ref_path in &req.reference_video_paths {
             ref_shas.push(sha256_file(ref_path)?);
         }
 
+        let series_id = req
+            .series_id
+            .clone()
+            .unwrap_or_else(|| compute_series_id(&req.source_lang, &req.target_lang, &ref_shas));
+
+        let profile_dir = self.store.profile_dir(&series_id);
+        let work_dir = profile_dir.join("work");
+        let bank_dir = profile_dir.join("voice_bank");
+        fs::create_dir_all(&work_dir).map_err(|source| VoxdubError::Io {
+            path: work_dir.clone(),
+            source,
+        })?;
+        fs::create_dir_all(&bank_dir).map_err(|source| VoxdubError::Io {
+            path: bank_dir.clone(),
+            source,
+        })?;
+
+        let build_job_id = format!("profile_{series_id}");
+        let total_refs = req.reference_video_paths.len();
+
+        // 1. Demux reference episodes
+        self.emit_progress(
+            DagStep::Demuxed,
+            ProgressPhase::Started,
+            format!("Demuxing {total_refs} reference video(s) for {series_id}..."),
+        );
+        let mut raw_wavs = Vec::with_capacity(total_refs);
+        for (idx, ref_video) in req.reference_video_paths.iter().enumerate() {
+            self.emit_progress(
+                DagStep::Demuxed,
+                ProgressPhase::Detail,
+                format!(
+                    "Demuxing reference video ({}/{total_refs}): {}",
+                    idx + 1,
+                    ref_video.display()
+                ),
+            );
+            let ref_wav = work_dir.join(format!("ref_{idx:02}_raw.wav"));
+            self.media.demux_to_wav(ref_video, &ref_wav).await?;
+            raw_wavs.push(ref_wav);
+        }
+        self.emit_progress(
+            DagStep::Demuxed,
+            ProgressPhase::Completed,
+            format!("Demuxed {total_refs} reference track(s)"),
+        );
+
+        // 2. Separate reference vocals
+        self.emit_progress(
+            DagStep::Separated,
+            ProgressPhase::Started,
+            format!("Separating vocals on {total_refs} reference track(s) ({separate_engine})..."),
+        );
+        let mut ref_vocals = Vec::with_capacity(total_refs);
+        for (idx, raw_wav) in raw_wavs.iter().enumerate() {
+            self.emit_progress(
+                DagStep::Separated,
+                ProgressPhase::Detail,
+                format!(
+                    "Separating vocals on reference track ({}/{total_refs})...",
+                    idx + 1
+                ),
+            );
+            let ref_stems_dir = work_dir.join(format!("stems/ref_{idx:02}"));
+            let sep = self
+                .sidecar
+                .separate(&SeparateRequest {
+                    job_id: build_job_id.clone(),
+                    input_wav_path: raw_wav.to_string_lossy().into_owned(),
+                    output_dir: ref_stems_dir.to_string_lossy().into_owned(),
+                    engine: separate_engine.clone(),
+                })
+                .await?;
+            ref_vocals.push(sep.vocals_wav_path);
+        }
+        self.emit_progress(
+            DagStep::Separated,
+            ProgressPhase::Completed,
+            format!("Separated {total_refs} reference vocal track(s)"),
+        );
+
+        // 3. Diarize and bank into profiles/<series_id>/voice_bank
+        self.emit_progress(
+            DagStep::VoiceBanked,
+            ProgressPhase::Started,
+            format!("Diarizing & banking reference voices ({diarize_engine})..."),
+        );
+        let bank = self
+            .sidecar
+            .diarize_and_bank(&DiarizeAndBankRequest {
+                job_id: build_job_id.clone(),
+                series_id: series_id.clone(),
+                target_lang: req.target_lang.clone(),
+                vocals_wav_paths: ref_vocals.clone(),
+                output_dir: bank_dir.to_string_lossy().into_owned(),
+                engine: diarize_engine,
+            })
+            .await?;
+        self.emit_progress(
+            DagStep::VoiceBanked,
+            ProgressPhase::Completed,
+            format!("Banked {} character profile(s)", bank.characters.len()),
+        );
+
+        // 4. Transcribe reference vocals (diarize=false) for style guide
+        self.emit_progress(
+            DagStep::Transcribed,
+            ProgressPhase::Started,
+            format!("Transcribing reference episodes ({asr_engine})..."),
+        );
+        let mut ref_segments = Vec::new();
+        for (idx, ref_vocal) in ref_vocals.iter().enumerate() {
+            self.emit_progress(
+                DagStep::Transcribed,
+                ProgressPhase::Detail,
+                format!(
+                    "Transcribing reference vocal track ({}/{total_refs})...",
+                    idx + 1
+                ),
+            );
+            let tx = self
+                .sidecar
+                .transcribe(&TranscribeRequest {
+                    job_id: build_job_id.clone(),
+                    lang: req.target_lang.clone(),
+                    vocals_wav_path: ref_vocal.clone(),
+                    engine: asr_engine.clone(),
+                    diarize: false,
+                })
+                .await?;
+            ref_segments.extend(tx.segments);
+        }
+        self.emit_progress(
+            DagStep::Transcribed,
+            ProgressPhase::Completed,
+            format!("Transcribed {} reference utterance(s)", ref_segments.len()),
+        );
+
+        // 5. Extract SeriesStyleGuide
+        self.emit_progress(
+            DagStep::StyleGuideExtracted,
+            ProgressPhase::Started,
+            "Extracting series style guide & glossary...".to_string(),
+        );
+        let guide = self
+            .sidecar
+            .extract_bible(&ExtractBibleRequest {
+                job_id: build_job_id,
+                series_id: series_id.clone(),
+                source_lang: req.source_lang.clone(),
+                target_lang: req.target_lang.clone(),
+                reference_segments: ref_segments,
+                speaker_bank: bank.clone(),
+                llm_config: req.llm_config,
+            })
+            .await?;
+
+        let bank_path = profile_dir.join("speaker_bank.json");
+        let guide_path = profile_dir.join("style_guide.json");
+        let profile_path = profile_dir.join("series_profile.json");
+        atomic_write_json(&bank_path, &bank)?;
+        atomic_write_json(&guide_path, &guide)?;
+
+        let profile = SeriesProfile {
+            series_id: series_id.clone(),
+            source_lang: req.source_lang,
+            target_lang: req.target_lang,
+            reference_media_hashes: ref_shas,
+            speaker_bank_path: bank_path.to_string_lossy().into_owned(),
+            style_guide_path: guide_path.to_string_lossy().into_owned(),
+            created_at_utc: Utc::now().to_rfc3339(),
+        };
+        atomic_write_json(&profile_path, &profile)?;
+        self.store.upsert_series_profile(&profile).await?;
+        let _ = fs::remove_dir_all(&work_dir);
+
+        self.emit_progress(
+            DagStep::StyleGuideExtracted,
+            ProgressPhase::Completed,
+            format!("Saved series profile {series_id}"),
+        );
+        Ok(profile)
+    }
+
+    pub async fn run(&self, mut req: DubJobRequest) -> Result<DubJobManifest> {
+        if !req.attestation.attested {
+            return Err(VoxdubError::RightsNotAttested);
+        }
+
+        req.separate_engine = normalize_engine_name(&req.separate_engine);
+        req.diarize_engine = normalize_engine_name(&req.diarize_engine);
+        req.asr_engine = normalize_engine_name(&req.asr_engine);
+
+        let mut ref_shas = Vec::with_capacity(req.reference_video_paths.len());
+        for ref_path in &req.reference_video_paths {
+            ref_shas.push(sha256_file(ref_path)?);
+        }
+
+        let (series_id, cached_profile) = match &req.series_id {
+            Some(explicit_sid) => {
+                let cached = load_valid_cached_series_profile(&self.store, explicit_sid).await?;
+                if req.reference_video_paths.is_empty() && cached.is_none() {
+                    return Err(VoxdubError::InvalidInput(format!(
+                        "series profile '{explicit_sid}' does not exist in store (or is missing artifacts on disk) and no --refs were provided"
+                    )));
+                }
+                (explicit_sid.clone(), cached)
+            }
+            None => {
+                if req.reference_video_paths.is_empty() {
+                    return Err(VoxdubError::InvalidInput(
+                        "at least one reference video path (--refs) or an existing --series profile is required"
+                            .to_string(),
+                    ));
+                }
+                let computed = compute_series_id(&req.source_lang, &req.target_lang, &ref_shas);
+                let cached = load_valid_cached_series_profile(&self.store, &computed).await?;
+                (computed, cached)
+            }
+        };
+
+        let source_sha = sha256_file(&req.source_video_path)?;
         let job_id = compute_job_id(&JobIdInputs {
             source_video_sha256: source_sha.clone(),
             reference_video_sha256s: ref_shas.clone(),
+            series_id: Some(series_id.clone()),
             source_lang: req.source_lang.clone(),
             target_lang: req.target_lang.clone(),
+            separate_engine: req.separate_engine.clone(),
+            diarize_engine: req.diarize_engine.clone(),
+            asr_engine: req.asr_engine.clone(),
             tts_engine: req.tts_engine.clone(),
             llm_config: req.llm_config.clone(),
         });
-        let series_id = compute_series_id(&req.source_lang, &req.target_lang, &ref_shas);
 
         let job_dir = self.store.job_dir(&job_id);
         fs::create_dir_all(&job_dir).map_err(|source| VoxdubError::Io {
@@ -142,11 +449,15 @@ impl<'a> DubOrchestrator<'a> {
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect();
+                existing.series_id = Some(series_id.clone());
+                existing.separate_engine = Some(req.separate_engine.clone());
+                existing.diarize_engine = Some(req.diarize_engine.clone());
+                existing.asr_engine = Some(req.asr_engine.clone());
                 existing.output_video_path = req.output_video_path.to_string_lossy().into_owned();
                 existing.attestation = req.attestation.clone();
                 existing
             }
-            None => build_initial_manifest(&job_id, &req, &source_sha, &ref_shas),
+            None => build_initial_manifest(&job_id, &series_id, &req, &source_sha, &ref_shas),
         };
 
         let mut force_downstream = false;
@@ -161,6 +472,11 @@ impl<'a> DubOrchestrator<'a> {
                     ProgressPhase::CachedSkip,
                     format!("{} (cached checkpoint found — skipping)", step_label(step)),
                 );
+                if step == DagStep::Transcribed
+                    && self.maybe_invoke_post_transcribe_hook(&job_id, &job_dir)?
+                {
+                    force_downstream = true;
+                }
                 continue;
             }
             force_downstream = true;
@@ -185,7 +501,16 @@ impl<'a> DubOrchestrator<'a> {
             self.store.record_step(&job_id, step, &running_rec).await?;
 
             let exec_res = self
-                .execute_step(step, &job_id, &series_id, &job_dir, &manifest_path, &req, &ref_shas)
+                .execute_step(
+                    step,
+                    &job_id,
+                    &series_id,
+                    cached_profile.as_ref(),
+                    &job_dir,
+                    &manifest_path,
+                    &req,
+                    &ref_shas,
+                )
                 .await;
 
             match exec_res {
@@ -215,6 +540,9 @@ impl<'a> DubOrchestrator<'a> {
                             artifact_count
                         ),
                     );
+                    if step == DagStep::Transcribed {
+                        let _ = self.maybe_invoke_post_transcribe_hook(&job_id, &job_dir)?;
+                    }
                 }
                 Err(err) => {
                     let failed_rec = StepRecord {
@@ -236,6 +564,37 @@ impl<'a> DubOrchestrator<'a> {
         Ok(manifest)
     }
 
+    fn maybe_invoke_post_transcribe_hook(&self, job_id: &str, job_dir: &Path) -> Result<bool> {
+        let Some(hook) = &self.post_transcribe_hook else {
+            return Ok(false);
+        };
+        let source_segments: Vec<TranscriptSegment> =
+            read_json_file(&job_dir.join("source_segments.json"))?;
+        let centroids_path = job_dir.join("source_centroids.json");
+        let source_centroids: BTreeMap<String, Vec<f32>> = if centroids_path.exists() {
+            read_json_file(&centroids_path)?
+        } else {
+            BTreeMap::new()
+        };
+        let speaker_bank: SpeakerBank = read_json_file(&job_dir.join("speaker_bank.json"))?;
+        let mapping: MappingTable = read_json_file(&job_dir.join("mapping_table.json"))?;
+
+        let ctx = PostTranscribeContext {
+            job_id,
+            job_dir,
+            source_segments: &source_segments,
+            source_centroids: &source_centroids,
+            speaker_bank: &speaker_bank,
+            mapping,
+        };
+        if let Some(updated_mapping) = hook(ctx)? {
+            atomic_write_json(&job_dir.join("mapping_table.json"), &updated_mapping)?;
+            atomic_write_json(&job_dir.join(MAPPING_USER_OVERRIDE_FILE), &updated_mapping)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn can_skip_step(&self, job_id: &str, step: DagStep) -> Result<bool> {
         let Some(rec) = self.store.get_step(job_id, step).await? else {
             return Ok(false);
@@ -243,10 +602,7 @@ impl<'a> DubOrchestrator<'a> {
         if rec.status != StepStatus::Completed || rec.artifact_paths.is_empty() {
             return Ok(false);
         }
-        Ok(rec
-            .artifact_paths
-            .iter()
-            .all(|p| Path::new(p).exists()))
+        Ok(rec.artifact_paths.iter().all(|p| Path::new(p).exists()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -255,6 +611,7 @@ impl<'a> DubOrchestrator<'a> {
         step: DagStep,
         job_id: &str,
         series_id: &str,
+        cached_profile: Option<&SeriesProfile>,
         job_dir: &Path,
         manifest_path: &Path,
         req: &DubJobRequest,
@@ -269,7 +626,12 @@ impl<'a> DubOrchestrator<'a> {
                 Ok(vec![manifest_path.to_string_lossy().into_owned()])
             }
             DagStep::Demuxed => {
-                let total_videos = 1 + req.reference_video_paths.len();
+                let reuse_profile = cached_profile.is_some();
+                let total_videos = if reuse_profile {
+                    1
+                } else {
+                    1 + req.reference_video_paths.len()
+                };
                 let mut artifacts = Vec::with_capacity(total_videos);
                 let src_wav = job_dir.join("source_raw.wav");
                 self.emit_progress(
@@ -285,24 +647,31 @@ impl<'a> DubOrchestrator<'a> {
                     .await?;
                 artifacts.push(src_wav.to_string_lossy().into_owned());
 
-                for (idx, ref_video) in req.reference_video_paths.iter().enumerate() {
-                    self.emit_progress(
-                        step,
-                        ProgressPhase::Detail,
-                        format!(
-                            "Demuxing reference video ({}/{total_videos}): {}",
-                            idx + 2,
-                            ref_video.display()
-                        ),
-                    );
-                    let ref_wav = job_dir.join(format!("ref_{idx:02}_raw.wav"));
-                    self.media.demux_to_wav(ref_video, &ref_wav).await?;
-                    artifacts.push(ref_wav.to_string_lossy().into_owned());
+                if !reuse_profile {
+                    for (idx, ref_video) in req.reference_video_paths.iter().enumerate() {
+                        self.emit_progress(
+                            step,
+                            ProgressPhase::Detail,
+                            format!(
+                                "Demuxing reference video ({}/{total_videos}): {}",
+                                idx + 2,
+                                ref_video.display()
+                            ),
+                        );
+                        let ref_wav = job_dir.join(format!("ref_{idx:02}_raw.wav"));
+                        self.media.demux_to_wav(ref_video, &ref_wav).await?;
+                        artifacts.push(ref_wav.to_string_lossy().into_owned());
+                    }
                 }
                 Ok(artifacts)
             }
             DagStep::Separated => {
-                let total_tracks = 1 + req.reference_video_paths.len();
+                let reuse_profile = cached_profile.is_some();
+                let total_tracks = if reuse_profile {
+                    1
+                } else {
+                    1 + req.reference_video_paths.len()
+                };
                 let src_raw = job_dir.join("source_raw.wav");
                 let src_stems_dir = job_dir.join("stems/source");
                 self.emit_progress(
@@ -316,30 +685,35 @@ impl<'a> DubOrchestrator<'a> {
                         job_id: job_id.to_string(),
                         input_wav_path: src_raw.to_string_lossy().into_owned(),
                         output_dir: src_stems_dir.to_string_lossy().into_owned(),
+                        engine: req.separate_engine.clone(),
                     })
                     .await?;
 
-                let mut ref_vocals = Vec::with_capacity(req.reference_video_paths.len());
-                for idx in 0..req.reference_video_paths.len() {
-                    self.emit_progress(
-                        step,
-                        ProgressPhase::Detail,
-                        format!(
-                            "Separating vocals on reference track ({}/{total_tracks})...",
-                            idx + 2
-                        ),
-                    );
-                    let ref_raw = job_dir.join(format!("ref_{idx:02}_raw.wav"));
-                    let ref_stems_dir = job_dir.join(format!("stems/ref_{idx:02}"));
-                    let ref_sep = self
-                        .sidecar
-                        .separate(&SeparateRequest {
-                            job_id: job_id.to_string(),
-                            input_wav_path: ref_raw.to_string_lossy().into_owned(),
-                            output_dir: ref_stems_dir.to_string_lossy().into_owned(),
-                        })
-                        .await?;
-                    ref_vocals.push(ref_sep.vocals_wav_path);
+                let mut ref_vocals = Vec::new();
+                if !reuse_profile {
+                    ref_vocals.reserve(req.reference_video_paths.len());
+                    for idx in 0..req.reference_video_paths.len() {
+                        self.emit_progress(
+                            step,
+                            ProgressPhase::Detail,
+                            format!(
+                                "Separating vocals on reference track ({}/{total_tracks})...",
+                                idx + 2
+                            ),
+                        );
+                        let ref_raw = job_dir.join(format!("ref_{idx:02}_raw.wav"));
+                        let ref_stems_dir = job_dir.join(format!("stems/ref_{idx:02}"));
+                        let ref_sep = self
+                            .sidecar
+                            .separate(&SeparateRequest {
+                                job_id: job_id.to_string(),
+                                input_wav_path: ref_raw.to_string_lossy().into_owned(),
+                                output_dir: ref_stems_dir.to_string_lossy().into_owned(),
+                                engine: req.separate_engine.clone(),
+                            })
+                            .await?;
+                        ref_vocals.push(ref_sep.vocals_wav_path);
+                    }
                 }
 
                 let index = SeparatedStemsIndex {
@@ -359,24 +733,44 @@ impl<'a> DubOrchestrator<'a> {
                 Ok(artifacts)
             }
             DagStep::VoiceBanked => {
-                let stems: SeparatedStemsIndex =
-                    read_json_file(&job_dir.join("separated_stems.json"))?;
-                let bank_dir = job_dir.join("voice_bank");
-                let bank = self
-                    .sidecar
-                    .diarize_and_bank(&DiarizeAndBankRequest {
-                        job_id: job_id.to_string(),
-                        series_id: series_id.to_string(),
-                        target_lang: req.target_lang.clone(),
-                        vocals_wav_paths: stems.ref_vocals_wav_paths,
-                        output_dir: bank_dir.to_string_lossy().into_owned(),
-                    })
-                    .await?;
+                let bank = if let Some(profile) = cached_profile {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Reusing cached SeriesProfile speaker bank for {series_id}: {}",
+                            profile.speaker_bank_path
+                        ),
+                    );
+                    read_json_file::<SpeakerBank>(Path::new(&profile.speaker_bank_path))?
+                } else {
+                    let stems: SeparatedStemsIndex =
+                        read_json_file(&job_dir.join("separated_stems.json"))?;
+                    let profile_dir = self.store.profile_dir(series_id);
+                    let shared_bank_dir = profile_dir.join("voice_bank");
+                    fs::create_dir_all(&shared_bank_dir).map_err(|source| VoxdubError::Io {
+                        path: shared_bank_dir.clone(),
+                        source,
+                    })?;
+                    let banked = self
+                        .sidecar
+                        .diarize_and_bank(&DiarizeAndBankRequest {
+                            job_id: job_id.to_string(),
+                            series_id: series_id.to_string(),
+                            target_lang: req.target_lang.clone(),
+                            vocals_wav_paths: stems.ref_vocals_wav_paths,
+                            output_dir: shared_bank_dir.to_string_lossy().into_owned(),
+                            engine: req.diarize_engine.clone(),
+                        })
+                        .await?;
+                    atomic_write_json(&profile_dir.join("speaker_bank.json"), &banked)?;
+                    banked
+                };
 
-                let bank_path = job_dir.join("speaker_bank.json");
-                atomic_write_json(&bank_path, &bank)?;
+                let job_bank_path = job_dir.join("speaker_bank.json");
+                atomic_write_json(&job_bank_path, &bank)?;
 
-                let mut artifacts = vec![bank_path.to_string_lossy().into_owned()];
+                let mut artifacts = vec![job_bank_path.to_string_lossy().into_owned()];
                 for ch in &bank.characters {
                     for clip in &ch.clips {
                         artifacts.push(clip.wav_path.clone());
@@ -395,81 +789,139 @@ impl<'a> DubOrchestrator<'a> {
                         job_id: job_id.to_string(),
                         lang: req.source_lang.clone(),
                         vocals_wav_path: stems.source_vocals_wav_path,
+                        engine: req.asr_engine.clone(),
+                        diarize: true,
                     })
                     .await?;
 
-                let mut ref_segments = Vec::new();
-                for ref_vocal in &stems.ref_vocals_wav_paths {
-                    let ref_tx = self
-                        .sidecar
-                        .transcribe(&TranscribeRequest {
-                            job_id: job_id.to_string(),
-                            lang: req.target_lang.clone(),
-                            vocals_wav_path: ref_vocal.clone(),
-                        })
-                        .await?;
-                    ref_segments.extend(ref_tx.segments);
+                let mut mapping = build_auto_mapping_table_with_centroids(
+                    job_id,
+                    &src_tx.segments,
+                    &src_tx.speaker_centroids,
+                    &bank,
+                );
+                let override_path = job_dir.join(MAPPING_USER_OVERRIDE_FILE);
+                if override_path.exists()
+                    && let Ok(saved_override) = read_json_file::<MappingTable>(&override_path)
+                {
+                    mapping = overlay_mapping_overrides(mapping, &saved_override);
                 }
 
-                let mapping = build_auto_mapping_table(job_id, &src_tx.segments, &bank);
-
                 let src_seg_path = job_dir.join("source_segments.json");
-                let ref_seg_path = job_dir.join("reference_segments.json");
+                let src_centroids_path = job_dir.join("source_centroids.json");
                 let mapping_path = job_dir.join("mapping_table.json");
                 atomic_write_json(&src_seg_path, &src_tx.segments)?;
-                atomic_write_json(&ref_seg_path, &ref_segments)?;
+                atomic_write_json(&src_centroids_path, &src_tx.speaker_centroids)?;
                 atomic_write_json(&mapping_path, &mapping)?;
 
-                Ok(vec![
+                let mut artifacts = vec![
                     src_seg_path.to_string_lossy().into_owned(),
-                    ref_seg_path.to_string_lossy().into_owned(),
+                    src_centroids_path.to_string_lossy().into_owned(),
                     mapping_path.to_string_lossy().into_owned(),
-                ])
+                ];
+
+                if cached_profile.is_none() {
+                    let mut ref_segments = Vec::new();
+                    for ref_vocal in &stems.ref_vocals_wav_paths {
+                        let ref_tx = self
+                            .sidecar
+                            .transcribe(&TranscribeRequest {
+                                job_id: job_id.to_string(),
+                                lang: req.target_lang.clone(),
+                                vocals_wav_path: ref_vocal.clone(),
+                                engine: req.asr_engine.clone(),
+                                diarize: false,
+                            })
+                            .await?;
+                        ref_segments.extend(ref_tx.segments);
+                    }
+                    let ref_seg_path = job_dir.join("reference_segments.json");
+                    atomic_write_json(&ref_seg_path, &ref_segments)?;
+                    artifacts.push(ref_seg_path.to_string_lossy().into_owned());
+                }
+
+                Ok(artifacts)
             }
             DagStep::StyleGuideExtracted => {
-                let ref_segments: Vec<TranscriptSegment> =
-                    read_json_file(&job_dir.join("reference_segments.json"))?;
-                let bank_path = job_dir.join("speaker_bank.json");
-                let bank: SpeakerBank = read_json_file(&bank_path)?;
+                let job_guide_path = job_dir.join("style_guide.json");
+                let job_profile_path = job_dir.join("series_profile.json");
 
-                let guide: SeriesStyleGuide = self
-                    .sidecar
-                    .extract_bible(&ExtractBibleRequest {
-                        job_id: job_id.to_string(),
+                if let Some(profile) = cached_profile {
+                    self.emit_progress(
+                        step,
+                        ProgressPhase::Detail,
+                        format!(
+                            "Loading SeriesStyleGuide from disk for {series_id}: {}",
+                            profile.style_guide_path
+                        ),
+                    );
+                    let latest_guide: SeriesStyleGuide =
+                        read_json_file(Path::new(&profile.style_guide_path))?;
+                    atomic_write_json(&job_guide_path, &latest_guide)?;
+                    atomic_write_json(&job_profile_path, profile)?;
+                } else {
+                    let ref_segments: Vec<TranscriptSegment> =
+                        read_json_file(&job_dir.join("reference_segments.json"))?;
+                    let bank: SpeakerBank = read_json_file(&job_dir.join("speaker_bank.json"))?;
+
+                    let guide: SeriesStyleGuide = self
+                        .sidecar
+                        .extract_bible(&ExtractBibleRequest {
+                            job_id: job_id.to_string(),
+                            series_id: series_id.to_string(),
+                            source_lang: req.source_lang.clone(),
+                            target_lang: req.target_lang.clone(),
+                            reference_segments: ref_segments,
+                            speaker_bank: bank.clone(),
+                            llm_config: req.llm_config.clone(),
+                        })
+                        .await?;
+
+                    let profile_dir = self.store.profile_dir(series_id);
+                    fs::create_dir_all(&profile_dir).map_err(|source| VoxdubError::Io {
+                        path: profile_dir.clone(),
+                        source,
+                    })?;
+                    let shared_bank_path = profile_dir.join("speaker_bank.json");
+                    if !shared_bank_path.exists() {
+                        atomic_write_json(&shared_bank_path, &bank)?;
+                    }
+                    let shared_guide_path = profile_dir.join("style_guide.json");
+                    let shared_profile_path = profile_dir.join("series_profile.json");
+                    atomic_write_json(&shared_guide_path, &guide)?;
+
+                    let profile = SeriesProfile {
                         series_id: series_id.to_string(),
                         source_lang: req.source_lang.clone(),
                         target_lang: req.target_lang.clone(),
-                        reference_segments: ref_segments,
-                        speaker_bank: bank,
-                        llm_config: req.llm_config.clone(),
-                    })
-                    .await?;
+                        reference_media_hashes: ref_shas.to_vec(),
+                        speaker_bank_path: shared_bank_path.to_string_lossy().into_owned(),
+                        style_guide_path: shared_guide_path.to_string_lossy().into_owned(),
+                        created_at_utc: Utc::now().to_rfc3339(),
+                    };
+                    atomic_write_json(&shared_profile_path, &profile)?;
+                    self.store.upsert_series_profile(&profile).await?;
 
-                let guide_path = job_dir.join("style_guide.json");
-                atomic_write_json(&guide_path, &guide)?;
-
-                let profile = SeriesProfile {
-                    series_id: series_id.to_string(),
-                    source_lang: req.source_lang.clone(),
-                    target_lang: req.target_lang.clone(),
-                    reference_media_hashes: ref_shas.to_vec(),
-                    speaker_bank_path: bank_path.to_string_lossy().into_owned(),
-                    style_guide_path: guide_path.to_string_lossy().into_owned(),
-                    created_at_utc: Utc::now().to_rfc3339(),
-                };
-                let profile_path = job_dir.join("series_profile.json");
-                atomic_write_json(&profile_path, &profile)?;
+                    atomic_write_json(&job_guide_path, &guide)?;
+                    atomic_write_json(&job_profile_path, &profile)?;
+                }
 
                 Ok(vec![
-                    guide_path.to_string_lossy().into_owned(),
-                    profile_path.to_string_lossy().into_owned(),
+                    job_guide_path.to_string_lossy().into_owned(),
+                    job_profile_path.to_string_lossy().into_owned(),
                 ])
             }
             DagStep::Translated => {
                 let source_segments: Vec<TranscriptSegment> =
                     read_json_file(&job_dir.join("source_segments.json"))?;
-                let style_guide: SeriesStyleGuide =
-                    read_json_file(&job_dir.join("style_guide.json"))?;
+                let shared_guide_path = self.store.profile_dir(series_id).join("style_guide.json");
+                let style_guide: SeriesStyleGuide = if shared_guide_path.exists() {
+                    let latest = read_json_file(&shared_guide_path)?;
+                    atomic_write_json(&job_dir.join("style_guide.json"), &latest)?;
+                    latest
+                } else {
+                    read_json_file(&job_dir.join("style_guide.json"))?
+                };
                 let mapping: MappingTable = read_json_file(&job_dir.join("mapping_table.json"))?;
 
                 let resp = self
@@ -553,7 +1005,13 @@ impl<'a> DubOrchestrator<'a> {
                     let safe_id: String = seg
                         .segment_id
                         .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
                         .collect();
                     let out_wav = synth_dir.join(format!("synth_{idx:04}_{safe_id}.wav"));
 
@@ -641,8 +1099,25 @@ impl<'a> DubOrchestrator<'a> {
     }
 }
 
+fn overlay_mapping_overrides(mut base: MappingTable, overrides: &MappingTable) -> MappingTable {
+    for ov in &overrides.entries {
+        if let Some(existing) = base
+            .entries
+            .iter_mut()
+            .find(|e| e.source_speaker_cluster == ov.source_speaker_cluster)
+        {
+            existing.action = ov.action;
+            existing.target_speaker_id = ov.target_speaker_id.clone();
+        } else {
+            base.entries.push(ov.clone());
+        }
+    }
+    base
+}
+
 fn build_initial_manifest(
     job_id: &str,
+    series_id: &str,
     req: &DubJobRequest,
     source_sha: &str,
     ref_shas: &[String],
@@ -671,6 +1146,10 @@ fn build_initial_manifest(
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
         reference_video_sha256s: ref_shas.to_vec(),
+        series_id: Some(series_id.to_string()),
+        separate_engine: Some(req.separate_engine.clone()),
+        diarize_engine: Some(req.diarize_engine.clone()),
+        asr_engine: Some(req.asr_engine.clone()),
         source_lang: req.source_lang.clone(),
         target_lang: req.target_lang.clone(),
         tts_engine: req.tts_engine.clone(),
@@ -682,9 +1161,48 @@ fn build_initial_manifest(
     }
 }
 
-pub fn build_auto_mapping_table(
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        norm_a += xf * xf;
+        norm_b += yf * yf;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom <= 1e-12 || !denom.is_finite() {
+        return None;
+    }
+    Some(((dot / denom).clamp(-1.0, 1.0)) as f32)
+}
+
+pub fn rank_source_clusters_by_duration(
+    source_segments: &[TranscriptSegment],
+) -> Vec<(String, u64)> {
+    let mut durations: BTreeMap<String, u64> = BTreeMap::new();
+    for seg in source_segments {
+        let dur = seg.end_ms.saturating_sub(seg.start_ms);
+        *durations
+            .entry(seg.source_speaker_cluster.clone())
+            .or_insert(0) += dur;
+    }
+    let mut ranked: Vec<(String, u64)> = durations.into_iter().collect();
+    ranked.sort_by(|(a_name, a_dur), (b_name, b_dur)| {
+        b_dur.cmp(a_dur).then_with(|| a_name.cmp(b_name))
+    });
+    ranked
+}
+
+pub fn build_auto_mapping_table_with_centroids(
     job_id: &str,
     source_segments: &[TranscriptSegment],
+    source_centroids: &BTreeMap<String, Vec<f32>>,
     speaker_bank: &SpeakerBank,
 ) -> MappingTable {
     let available_chars: Vec<&CharacterVoiceProfile> = speaker_bank
@@ -693,39 +1211,100 @@ pub fn build_auto_mapping_table(
         .filter(|c| !c.clips.is_empty())
         .collect();
 
-    let mut seen = BTreeSet::new();
-    let mut ordered_clusters = Vec::new();
-    for seg in source_segments {
-        if seen.insert(seg.source_speaker_cluster.clone()) {
-            ordered_clusters.push(seg.source_speaker_cluster.clone());
-        }
+    let ranked_clusters = rank_source_clusters_by_duration(source_segments);
+    if available_chars.is_empty() {
+        let entries = ranked_clusters
+            .into_iter()
+            .map(|(cluster, _)| SpeakerMapEntry {
+                source_speaker_cluster: cluster,
+                action: MapAction::SkipSfx,
+                target_speaker_id: None,
+            })
+            .collect();
+        return MappingTable {
+            job_id: job_id.to_string(),
+            entries,
+        };
     }
 
-    let entries = ordered_clusters
-        .into_iter()
-        .enumerate()
-        .map(|(idx, cluster)| {
-            if available_chars.is_empty() {
-                SpeakerMapEntry {
-                    source_speaker_cluster: cluster,
-                    action: MapAction::SkipSfx,
-                    target_speaker_id: None,
-                }
+    let mut assigned = vec![false; available_chars.len()];
+    let mut entries = Vec::with_capacity(ranked_clusters.len());
+
+    for (rank_idx, (cluster, _dur)) in ranked_clusters.into_iter().enumerate() {
+        let chosen_idx = if let Some(src_vec) =
+            source_centroids.get(&cluster).filter(|v| !v.is_empty())
+        {
+            // 1. Prefer highest cosine-similarity among unassigned characters first (distinct primary voices when M <= K).
+            let best_unassigned = available_chars
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !assigned[*idx])
+                .filter_map(|(idx, ch)| {
+                    let cvec = ch.embedding_centroid.as_deref()?;
+                    let score = cosine_similarity(src_vec, cvec)?;
+                    Some((idx, score))
+                })
+                .max_by(|(ia, sa), (ib, sb)| {
+                    sa.partial_cmp(sb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| ib.cmp(ia))
+                })
+                .map(|(idx, _)| idx);
+
+            if let Some(idx) = best_unassigned {
+                Some(idx)
             } else {
-                let target = available_chars[idx % available_chars.len()];
-                SpeakerMapEntry {
-                    source_speaker_cluster: cluster,
-                    action: MapAction::Map,
-                    target_speaker_id: Some(target.speaker_id.clone()),
-                }
+                // 2. Once all K characters with centroids are assigned (M > K), pick best cosine among all characters.
+                available_chars
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, ch)| {
+                        let cvec = ch.embedding_centroid.as_deref()?;
+                        let score = cosine_similarity(src_vec, cvec)?;
+                        Some((idx, score))
+                    })
+                    .max_by(|(ia, sa), (ib, sb)| {
+                        sa.partial_cmp(sb)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| ib.cmp(ia))
+                    })
+                    .map(|(idx, _)| idx)
             }
-        })
-        .collect();
+        } else {
+            None
+        };
+
+        let target_idx = match chosen_idx {
+            Some(idx) => idx,
+            None => {
+                // Fallback to first unassigned character, or speaking-duration rank round-robin once all K are used.
+                assigned
+                    .iter()
+                    .position(|used| !*used)
+                    .unwrap_or(rank_idx % available_chars.len())
+            }
+        };
+        assigned[target_idx] = true;
+
+        entries.push(SpeakerMapEntry {
+            source_speaker_cluster: cluster,
+            action: MapAction::Map,
+            target_speaker_id: Some(available_chars[target_idx].speaker_id.clone()),
+        });
+    }
 
     MappingTable {
         job_id: job_id.to_string(),
         entries,
     }
+}
+
+pub fn build_auto_mapping_table(
+    job_id: &str,
+    source_segments: &[TranscriptSegment],
+    speaker_bank: &SpeakerBank,
+) -> MappingTable {
+    build_auto_mapping_table_with_centroids(job_id, source_segments, &BTreeMap::new(), speaker_bank)
 }
 
 fn select_character_for_segment<'b>(
